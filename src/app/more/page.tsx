@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import { CalendarDays, ChartColumn, ChevronRight, FileSpreadsheet, LogOut, Package, Plus, Send, UserRound, Wheat } from "lucide-react";
+import { ChartColumn, ChevronRight, FileSpreadsheet, LogOut, Package, Plus, Send, TriangleAlert, UserRound } from "lucide-react";
 import { signOut } from "@/app/login/actions";
 import { InstallHint } from "@/components/pwa";
 import { Card, PageHeader, SectionTitle } from "@/components/ui";
@@ -10,19 +10,17 @@ import { getMember } from "@/lib/auth";
 export const metadata: Metadata = { title: "More" };
 
 const LINKS = [
-  { href: "/log", label: "Add entry", note: "Spray, tank mix, other baja or a problem", icon: Plus },
-  { href: "/calendar", label: "Calendar", note: "What was done each day, batch milestones", icon: CalendarDays },
-  { href: "/products", label: "Products", note: "Racun & baja, waiting periods, usage", icon: Package },
-  { href: "/varieties", label: "Varieties", note: "Jenis cili and their day counts", icon: Wheat },
-  { href: "/reports", label: "Reports", note: "EC/pH trends, AB used, rotation, batches", icon: ChartColumn },
+  { href: "/log", label: "Add entry", note: "Main Supplies or one of the 5 records", icon: Plus },
+  { href: "/supplies", label: "Main Supplies", note: "Racun, foliar, Baja Tambahan, Baja AB and stock left", icon: Package },
+  { href: "/problems", label: "Problems", note: "Photos, what went wrong and the solution", icon: TriangleAlert },
+  { href: "/reports", label: "Reports", note: "Drip and polybag EC/pH, Baja AB used, sprays", icon: ChartColumn },
 ];
 
 const EXPORTS = [
-  { href: "/export/entries", label: "All entries", note: "Sprays, tank mixes and other baja" },
-  { href: "/export/batches", label: "All batches", note: "Planting dates and milestones" },
-  { href: "/export/problems", label: "All problems", note: "With what was done and the lesson" },
+  { href: "/export/entries", label: "All records", note: "Stock AB, daily drip, polybag, Racun + Foliar" },
+  { href: "/export/supplies", label: "Main Supplies", note: "Every purchase and the stock left" },
+  { href: "/export/problems", label: "All problems", note: "What went wrong and the solution" },
 ];
-
 export default function MorePage() {
   return (
     <>
@@ -75,8 +73,8 @@ export default function MorePage() {
           <div className="text-[15px]">
             <p className="font-medium">Logging from Telegram</p>
             <p className="mt-0.5 text-ink-2">
-              Soon dad can send sprays, tank mixes, baja and problems (with photos) to the farm bot, and
-              they&apos;ll show up here automatically.
+              Send &quot;hi&quot; to the farm bot for two buttons: Main Supplies and Records. Photos become problems.
+              Everything shows up here automatically.
             </p>
           </div>
         </Card>

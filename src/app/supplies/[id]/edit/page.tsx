@@ -5,11 +5,11 @@ import { deleteProduct } from "@/app/actions";
 import { DeleteButton } from "@/components/form-ui";
 import { ProductForm } from "@/components/product-form";
 import { PageHeader, PageSkeleton } from "@/components/ui";
-import { getProduct, getProductUsage } from "@/lib/data";
+import { getProduct, getSupplies } from "@/lib/data";
 
 export const metadata: Metadata = { title: "Edit product" };
 
-export default function EditProductPage(props: PageProps<"/products/[id]/edit">) {
+export default function EditProductPage(props: PageProps<"/supplies/[id]/edit">) {
   return (
     <div className="mx-auto max-w-2xl">
       <Suspense fallback={<PageSkeleton />}>
@@ -19,23 +19,20 @@ export default function EditProductPage(props: PageProps<"/products/[id]/edit">)
   );
 }
 
-async function EditProduct({ params }: { params: PageProps<"/products/[id]/edit">["params"] }) {
+async function EditProduct({ params }: { params: PageProps<"/supplies/[id]/edit">["params"] }) {
   const { id } = await params;
   const product = await getProduct(id);
   if (!product) notFound();
-  const used = (await getProductUsage()).find((u) => u.product.id === id)?.uses ?? 0;
+  const row = (await getSupplies()).find((u) => u.product.id === id)!;
+  const used = row.uses > 0 || row.stock.purchases > 0;
   return (
     <>
       <PageHeader
         title="Edit product"
-        subtitle={used ? `Used in ${used} entries. Waiting-period changes only affect new sprays.` : undefined}
-        action={
-          used === 0 && (
-            <DeleteButton action={deleteProduct} fields={{ id }} confirmText={`Delete ${product.name}?`} />
-          )
-        }
+        subtitle={used ? "Already in records. Waiting-period changes only affect new sprays." : undefined}
+        action={!used && <DeleteButton action={deleteProduct} fields={{ id }} confirmText={`Delete ${product.name}?`} />}
       />
-      <ProductForm product={product} defaultCategory={product.category} cancelHref={`/products/${id}`} />
+      <ProductForm product={product} defaultCategory={product.category} used={used} cancelHref={`/supplies/${id}`} />
     </>
   );
 }

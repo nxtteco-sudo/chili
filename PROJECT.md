@@ -2,7 +2,7 @@
 
 A farm logbook for a chili farm. The farmer logs everything (planting batches, pesticide sprays, AB fertilizer tank mixes, other baja, problems and how they were solved) by messaging a **Telegram bot** in mixed English/Malay. Every entry appears on a **dashboard** (installable PWA) that works on phone and laptop. When a problem comes back, the farmer can ask the bot or search the dashboard to see what was done the first time and whether it worked.
 
-> Status: **Phase 2 in progress** (2026-10-24): app code switched to Supabase (database, private photo storage, email + password login, member allow-list). Waiting on: run `supabase/migrations/0001_init.sql`, create the two accounts.
+> Status (2026-12-03): live. Dashboard on Vercel, bot on a webhook. Rebuilt around dad's own system: **Main Supplies** + **5 Records** (see §5 and §6). Sections 7 onward are the original plan; where they differ, §5, §6 and the code win.
 
 ---
 
@@ -88,140 +88,72 @@ A single Next.js project contains both the bot webhook and the dashboard.
 
 ## 5. Telegram bot
 
-### 5.1 Main menu (persistent keyboard)
+Dad's own system (December 2026). Everything is logged under two buttons.
+
+### 5.1 "hi" → two buttons
 
 ```
-[ 🧪 Spray ]  [ 🪣 Tank mix (AB) ]
-[ 🌱 Other baja ]  [ ⚠️ Problem ]
-[ 🌶️ Batch ]  [ 🔍 Cari (search) ]  [ 📋 Recent ]
+Dad:  hi
+Bot:  🌶️ Kebun Cili — nak catat apa?
+      [ 📦 Main Supplies ]  [ 📋 Records ]
 ```
 
-### 5.2 Two ways to log
+**📦 Main Supplies** (what was bought): pick a category, then the product (or type a new name), then the amount and the day.
 
-**A. Buttons (guided).** The bot asks one question at a time and offers quick-pick buttons, using recent products, common dosages and "Skip".
+| Category | What it is | Measured in |
+|---|---|---|
+| Racun Serangga | Pesticide, sprayed | ml / g / L / kg |
+| Foliar | Leaf feed, sprayed with the racun | ml / L / g / kg |
+| Baja Tambahan | Extra fertilizer, mixed into Baja A | kg / g / L / ml |
+| Baja AB | Bought in sets: **1 set = A 14 kg + B 14 kg** | set |
 
-**B. Free text.** Dad types naturally, and Claude extracts a structured entry.
+**📋 Records** (his 5 jobs):
 
-```
-Dad:  pagi tadi sembur racun Movento 20ml satu tong, 4 tong, sebab ada thrips
-Bot:  🧪 SPRAY — semak dulu: (check first)
-      📅 24 Okt, pagi
-      💊 Movento (insecticide)
-      📏 20ml / tong × 4 tong = 80ml
-      🎯 Sebab: thrips
-      🌶️ Batch: Okt 2026 (day 45)
-      [ ✅ Betul, simpan ]  [ ✏️ Edit ]  [ ❌ Batal ]
-```
+1. **🪣 Stock AB**: A and B are each mixed in their own tank of water (usually 140 L). Sometimes a Baja Tambahan goes into A. This is the concentrated stock, not the drip water. The kg of A and B come out of the Baja AB stock.
+2. **💧 Daily drip**: litres to the plants, the time, EC and pH.
+3. **🌱 Polybag**: EC and pH at the polybag, morning (pagi) or evening (petang).
+4. **🧪 Racun + Foliar**: one or more products mixed with water and sprayed. Shows the safe-to-harvest date from the longest racun waiting period.
+5. **⚠️ Problem**: a photo, what's wrong, and dad's solution. After saving, the bot shows similar past problems and their solutions ("Pernah jadi sebelum ni").
 
-**Every entry is confirmed before saving.** Nothing reaches the database until dad taps ✅. Fields the AI couldn't fill are shown as `?` so he can add them or skip.
+Each step offers buttons ("Macam dulu" = same as last time, 140 L, Skip...) and also accepts typing. The summary is confirmed with ✅ Betul, simpan / 🔁 Ulang / ❌ Batal. After saving, the reply shows the stock left of the products used, plus `↩️ Salah? Padam` (undo) and `🏠 Menu`.
+
+### 5.2 Typing instead of buttons
+
+Dad can also just type, e.g. `10am AB BAJA EC1.8 PH 6.0` (daily drip), `polybag pagi EC 2.4 ph 5.9`, `Daltarin 60ml + baja daun 400ml, 200 liter air` (Racun + Foliar), `bancuh stok A 5kg B 5kg` (Stock AB) or `BAJA AB 14KG SET 25SET` (Main Supplies). The AI (OpenAI, `src/lib/ai/parse.ts`) reads it into the same fields; the bot asks only for what is missing and saves straight away, with the Padam button as the safety net.
 
 ### 5.3 Photos
 
-- A photo sent on its own makes the bot ask: *"Gambar ni untuk apa?"* ("What is this photo for?") `[⚠️ Masalah baru (new problem)] [📎 Tambah ke entry terakhir (add to last entry)] [🔍 Cari masalah sama (find a similar problem)]`
-- A photo with a caption is parsed the same way as free text, with the photo attached.
-- Several photos sent together (a Telegram album) are grouped into one entry.
+A photo always starts (or adds to) a **Problem**. A caption becomes "what's wrong". Several photos sent together (an album) go into the same problem. The webhook is set with `max_connections: 1` so album photos are handled one at a time.
 
-### 5.4 Problem flow
-
-1. **New problem.** Photo(s) and a description. Claude suggests the symptoms, a likely cause and tags.
-2. **Similar past cases check.** Before saving, the bot shows up to 3 similar past problems:
-   ```
-   🔁 Pernah jadi sebelum ni: (this happened before)
-   1. 12 Mac 2026 — Daun kerinting (thrips)
-      Buat: Movento 20ml/tong, 2 kali, 7 hari jarak
-      Hasil: ✅ Selesai lepas 10 hari
-      [ Lihat (view) ]
-   ```
-3. **Actions.** Sprays, tank mixes or baja logged while a problem is open can be linked to it, either automatically ("Ini untuk masalah thrips?" — "Is this for the thrips problem?") or by hand.
-4. **Follow-ups.** Dad replies to the problem message with a new photo or note, e.g. *"lepas 5 hari dah kurang"* ("less after 5 days"), and it is added to that problem's timeline.
-5. **Close.** `/tutup` (close) or a button sets the outcome: ✅ Selesai (solved) / ⚠️ Separuh (partly) / ❌ Tak jadi (didn't work), plus what he learned.
-
-### 5.5 Search ("have we seen this before?")
-
-- `🔍 Cari` + text: *"buah reput"* ("rotting fruit")
-- `🔍 Cari` + photo: Claude describes the photo, then the description is searched
-- Results show date, problem, what was done, the outcome and a dashboard link
-
-### 5.6 Commands
+### 5.4 Commands
 
 | Command | Action |
 |---|---|
-| `/start` | Register (if whitelisted), show menu |
-| `/recent` | Last 10 entries |
-| `/open` | Open (unresolved) problems |
-| `/cari <text>` | Search past problems and logs |
-| `/undo` | Delete the last entry (with confirmation) |
+| `hi`, `/start`, `/menu` | The two buttons |
+| `/stok` | Stock left, by category (Baja AB as A kg and B kg) |
+| `/batal` | Cancel what is in progress |
 | `/dashboard` | Link to the dashboard |
+| `/id` | Your Telegram ID (to be added to `telegram_users`) |
 
 ---
 
 ## 6. What gets recorded
 
-How the farm works: chili grows in **polybags on drip**. **AB fertilizer** is mixed into a **big tank** and the timer drips it automatically (water and fertilizer together), so individual drip runs are **not** logged. Only **pesticides are sprayed**. **No money (RM)** anywhere: costs, prices and harvest kg live in the separate accounts dashboard.
+How the farm works: chili grows in **polybags on drip**. **No money (RM)** anywhere: costs, prices and harvest kg live in the separate accounts dashboard.
 
-### 🌶️ Planting batch (Musim tanam)
-The farmer keys in everything. One or several batches can be active at once.
-- Batch name (e.g. "Batch Okt 2026")
-- Variety (picked from his own saved list, or typed new)
-- Seeds sown date (*tabur benih / semai*) + number of seeds (optional)
-- Transplanted to polybag date (*pindah ke polibeg*) + number of polybags (optional)
-- Actual milestones, tapped when they happen: first flowers, first harvest, end of crop
-- Notes, photos
-- **Expected dates:** if the variety has the farmer's own day counts (see below), the app shows expected flowering / first harvest / end dates next to the actual ones. If no day counts, only actual dates are shown.
-- **Plant stage is automatic** (nursery → vegetative → flowering → harvesting → ended), from the batch dates and milestones.
+| Record | Stored in | Fields |
+|---|---|---|
+| Main Supplies purchase | `purchases` | product, amount (in the product's unit; Baja AB in sets), day |
+| Product | `products` | name, category (`racun` / `foliar` / `baja_tambahan` / `baja_ab`), unit, active ingredient + waiting period (racun), notes |
+| Stock AB | `activities`, type `stock_ab` | Baja AB product, A kg, B kg, water per tank (L), Baja Tambahan in A (product + amount) |
+| Daily drip | `drip_readings`, kind `drip` | time, litres, EC, pH |
+| Polybag | `drip_readings`, kind `polybag` | time, morning / evening, EC, pH |
+| Racun + Foliar | `activities`, type `spray` | products + amounts, water (L), pest / reason, safe-to-harvest date |
+| Problem | `problems` | photos, what's wrong (`title`), `solution`, date |
 
-### 🌱 Variety (saved list, keyed in by the farmer)
-- Name (e.g. "Kulai 461")
-- Optional day counts from his experience: sow → transplant, transplant → flowering, transplant → first harvest, harvest season length
-- Notes
+**Stock left** = everything bought minus everything used in records. Baja AB is tracked per side: A left = sets × 14 kg − kg of A mixed, and the same for B.
 
-### 🧪 Pesticide / spray
-- Date and time (default: now; "pagi tadi" / "semalam" (this morning / yesterday) are understood)
-- Product (from the product list or new): type, active ingredient
-- Dosage per tank + tank size (e.g. 20 ml per 16 L), number of tanks, total used
-- Target pest / disease / reason
-- Weather (sunny / cloudy / hot / windy / rain after spray)
-- Pre-harvest interval (*tempoh selamat*) from the product → earliest safe harvest date
-- Batch (auto when only one batch is active; asked when several are)
-- Linked problem (optional)
-- Photos, notes
-
-### 🪣 Tank mix (AB) — replaces Baja + Water
-One entry each time a **new big tank** is mixed. EC and pH are measured only at mixing time.
-- Date and time
-- A amount + B amount (with unit, e.g. 2 L each)
-- Water volume in the tank (L)
-- **EC** (mS/cm) and **pH** readings
-- Extra fertilizer added to the tank (optional, one or more lines: product + amount, e.g. Calcium Nitrate 2 kg)
-- Batch(es) it feeds
-- Linked problem (optional)
-- Photos, notes
-
-### 🌱 Other baja
-For fertilizer **not** given through the drip tank (foliar spray, tabur manure, etc.). Products are keyed in by the farmer.
-- Date and time
-- Product + quantity + unit
-- Method: foliar spray / tabur (spread) / siram (poured) / other
-- Batch, linked problem (optional)
-- Photos, notes
-
-### ⚠️ Problem
-- Date found, batch
-- Title (short, e.g. "Daun kerinting" (curled leaves))
-- Symptoms (free text + tags)
-- Affected part: leaf / stem / root / flower / fruit / whole plant
-- Severity: low / medium / high
-- Suspected cause (pest / disease / nutrient / water / weather / unknown)
-- Photos
-- **Actions:** links to spray / tank mix / other baja entries + free-text actions ("buang daun sakit" — removed the sick leaves)
-- **Follow-ups:** dated notes + photos
-- **Outcome:** solved / partly / not solved, date resolved, lesson learned
-- Status: open / resolved
-
-### 📦 Product (keyed in by the farmer, no prices)
-- Name, category (pesticide / fertilizer), type, active ingredient or NPK, unit
-- Waiting period before harvest (*tempoh selamat*, pesticides)
-- Notes
+The old features (planting batches, varieties, calendar, AB tank mix with EC/pH, "other baja", problem follow-ups and outcomes) were removed in December 2026. Their tables are still in the database but unused. Migration `0007_new_flow.sql` moved the existing data across: pesticides → Racun Serangga, Ancom Boom Flower → Foliar, Baja AB → sets (350 kg → 25 sets), the one spray → a Racun + Foliar record, drip readings → daily drip.
 
 ---
 

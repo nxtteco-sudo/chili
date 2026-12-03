@@ -1,28 +1,32 @@
 import "server-only";
 import type { Catalog } from "@/lib/bot/store";
+import type { AiItem } from "@/lib/bot/flows";
+import type { Category, Period } from "@/lib/types";
 
-// Turns a typed message ("pagi tadi sembur Movento 20ml satu tong, 4 tong, sebab
-// thrips") into the answers the guided flows would have collected. The AI only
-// suggests: every value is re-checked by the flow's own validation, and
-// nothing is saved until the farmer taps ✅ (PROJECT.md §8).
+// Turns a typed message ("sembur Daltarin 60ml + baja daun 400ml, 200 liter air")
+// into the answers the guided flows would have collected. The AI only suggests:
+// every value is re-checked by the flow's own validation.
 
 const MODEL = process.env.OPENAI_MODEL ?? "gpt-5.4-mini";
 
-export type NewProduct = { name: string; category: "pesticide" | "fertilizer"; unit: string; quantity?: number; quantityUnit?: string };
+export type NewProduct = { name: string; category: Category; unit: string; quantity?: number; quantityUnit?: string };
 
 export type AiEntry =
-  | { type: "spray" | "tank_mix" | "fertilizer"; fields: Record<string, unknown> }
-  | { type: "products"; products: NewProduct[]; daysAgo: number }
-  | { type: "drip_reading"; ec?: number; ph?: number; daysAgo: number; time?: string };
+  | { type: "supply"; products: NewProduct[]; daysAgo: number }
+  | { type: "drip"; litres?: number; ec?: number; ph?: number; time?: string }
+  | { type: "polybag"; ec?: number; ph?: number; period?: Period; time?: string }
+  | { type: "stock_ab"; fields: Record<string, unknown> }
+  | { type: "spray"; items: AiItem[]; fields: Record<string, unknown> };
 
 const nullable = (type: string, extra: object = {}) => ({ type: [type, "null"], ...extra });
+const UNIT_ENUM = ["ml", "g", "L", "kg", "set"];
 
 const SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["type", "products", "daysAgo", "productName", "unit", "dosePerTank", "tankSizeL", "tanks", "target", "weather", "abUnit", "aAmount", "bAmount", "waterL", "ec", "ph", "quantity", "method", "time"],
+  required: ["type", "products", "items", "daysAgo", "aKg", "bKg", "waterL", "litres", "ec", "ph", "time", "period", "target"],
   properties: {
-    type: { type: "string", enum: ["spray", "tank_mix", "fertilizer", "products", "drip_reading", "unknown"] },
+    type: { type: "string", enum: ["supply", "stock_ab", "drip", "polybag", "spray", "unknown"] },
     products: {
       type: "array",
       items: {
@@ -31,56 +35,65 @@ const SCHEMA = {
         required: ["name", "category", "unit", "quantity", "quantityUnit"],
         properties: {
           name: { type: "string" },
-          category: { type: "string", enum: ["pesticide", "fertilizer"] },
-          unit: { type: "string", enum: ["ml", "g", "L", "kg"] },
+          category: { type: "string", enum: ["racun", "foliar", "baja_tambahan", "baja_ab"] },
+          unit: { type: "string", enum: UNIT_ENUM },
           quantity: { type: ["number", "null"] },
-          quantityUnit: { type: ["string", "null"], enum: ["ml", "g", "L", "kg", null] },
+          quantityUnit: { type: ["string", "null"], enum: [...UNIT_ENUM, null] },
+        },
+      },
+    },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "category", "quantity", "unit"],
+        properties: {
+          name: { type: "string" },
+          category: { type: "string", enum: ["racun", "foliar"] },
+          quantity: { type: ["number", "null"] },
+          unit: { type: ["string", "null"], enum: ["ml", "g", "L", "kg", null] },
         },
       },
     },
     daysAgo: nullable("integer"),
-    productName: nullable("string"),
-    unit: nullable("string", { enum: ["ml", "g", "L", "kg", null] }),
-    dosePerTank: nullable("number"),
-    tankSizeL: nullable("number"),
-    tanks: nullable("number"),
-    target: nullable("string"),
-    weather: nullable("string"),
-    abUnit: nullable("string", { enum: ["L", "ml", "kg", "g", null] }),
-    aAmount: nullable("number"),
-    bAmount: nullable("number"),
+    aKg: nullable("number"),
+    bKg: nullable("number"),
     waterL: nullable("number"),
+    litres: nullable("number"),
     ec: nullable("number"),
     ph: nullable("number"),
     time: nullable("string"),
-    quantity: nullable("number"),
-    method: nullable("string", { enum: ["foliar", "tabur", "siram", "other", null] }),
+    period: nullable("string", { enum: ["morning", "evening", null] }),
+    target: nullable("string"),
   },
 } as const;
 
-const instructions = (products: string[], today: string) => `You read short farm-log messages from a chili farmer in Malaysia, written in Malay, English or a mix (with typos and short forms), and fill in a form.
+const instructions = (products: string[], today: string) => `You read short farm-log messages from a chili farmer in Malaysia, written in Malay, English or a mix (with typos and short forms), and fill in a form. Today is ${today}.
 
-The farm: chili in polybags on drip. Only pesticides are sprayed. "AB" fertilizer is mixed in a big tank. Today is ${today}.
+The farm: chili in polybags, fed by drip. His system:
+- Main Supplies = things he bought, in 4 categories: racun (Racun Serangga: insecticide, fungicide, miticide), foliar (leaf feed / baja daun, sprayed with the racun), baja_tambahan (extra fertilizer he mixes into Baja A), baja_ab (Baja AB, bought in sets; 1 set = A 14 kg + B 14 kg).
+- Stock AB = he mixes Baja A and Baja B, each in its own tank of water (usually 140 L). This is concentrated stock, not drip water.
+- Daily drip = how many litres went to the plants through the drip, the time, and the EC / pH of that water.
+- Polybag = EC / pH measured at the polybag, in the morning or the evening.
+- Racun + Foliar = he mixes one or more racun / foliar products with water and sprays.
 
-Decide the entry type:
-- "spray": spraying pesticide (sembur, racun, spray, drench a product).
-- "tank_mix": mixing a new AB fertilizer tank (baja A dan B, tangki, EC/pH readings).
-- "fertilizer": other fertilizer applied by hand or foliar, not through the drip tank (tabur, siram, baja daun).
-- "drip_reading": the farmer reports an EC and/or pH reading measured where the water comes out of the drip line (e.g. "10AM AB Baja EC 1.8", "EC drip 2.1 pH 6.2"). The AB fertilizer is sent to the plants through the drip, so a message that only gives a reading (no amounts of A or B, no tank size) is a drip_reading, NOT a tank_mix. Fill ec and/or ph, and time as 24-hour "HH:MM" if a clock time is written ("10AM" -> "10:00", "3pm" -> "15:00"), otherwise null. Use tank_mix only when he says he mixed/prepared a tank or gives amounts of A and B.
-- "products": the farmer lists products he bought, received or wants added to his product list (beli, stock, tambah produk, "have/ada 25 set" of a product with a pack size), without spraying or mixing anything. A message that only says what he has in stock (e.g. "Baja AB have 25 set each 14kg") is "products", not tank_mix. Fill "products" with one item per product. Leave it an empty list for every other type.
-- "unknown": anything else, or you cannot tell.
-
-For "products": quantity is the TOTAL amount bought of that product, and quantityUnit its unit. When the farmer gives a pack size AND how many packs (set, beg, karung, botol, tin, bungkus, pek, x, unit, pcs), multiply them: total = number of packs x pack size. Examples: "BAYER INFINITO 1L" -> 1 L. "2 botol Score 500ml" -> 1000 ml. "BAJA AB 14KG SET 25SET" -> 14 kg x 25 sets = 350 kg. "Urea 25kg 10 beg" -> 250 kg. "Antracol 1KG x3" -> 3 kg. quantity is null only if no amount is written at all. daysAgo (top level) is when it was bought: "semalam" = 1, today or not stated = 0. If a product is the same as one in the known list, use the list name exactly. name is the brand and product name tidied into normal capitalisation (e.g. "Bayer Antracol 70WP"), without the pack size. category is pesticide (insecticide, fungicide, miticide, herbicide) or fertilizer. unit is the unit doses are measured in: g for powders and granules (WP, WG, SP, WDG, kg packs), ml for liquids (SC, EC, SL, litre packs), kg for fertilizers.
+Decide the type:
+- "supply": he lists what he bought / received / wants added (beli, stock, tambah produk), without using it. One item in "products" per product.
+- "stock_ab": he mixed A and B stock (baja A, baja B, tangki stok, kg of A / B). Fill aKg, bKg (kilograms), waterL (litres per tank) when written.
+- "drip": a drip reading: litres to the plants and/or EC / pH of the drip water, often with a clock time (e.g. "10AM AB Baja EC 1.8 PH 6.0", "drip 500L EC 2.1"). A message that only gives EC / pH with no word about polybag is "drip".
+- "polybag": EC / pH measured at the polybag (polybag, pagi / petang reading at the bag). period: "morning" (pagi) or "evening" (petang) if said.
+- "spray": he sprayed racun and/or foliar (sembur, spray, racun, baja daun). One item in "items" per product with its amount, and waterL = total water mixed.
+- "unknown": anything else.
 
 Rules:
-- Only fill what the message actually says. Use null for anything not stated. Never guess numbers.
-- "tong" means one sprayer tank. dosePerTank is the amount for ONE tank, in the product's own unit. "20ml satu tong, 4 tong" = dosePerTank 20, tanks 4. If only a total is given, leave dosePerTank null.
-- tankSizeL is the tank volume in litres, only if stated.
-- daysAgo: 0 for today / pagi tadi / tadi / petang tadi, 1 for semalam, 2 for kelmarin or "2 hari lepas", and so on. null if no day is mentioned.
-- productName: the product the farmer names. If it is the same product as one in this list (allowing for typos and different spelling), use the list name exactly. Otherwise write the name as the farmer wrote it, tidied up (no quantity or unit in it). null if no product is named. Known products: ${products.length ? products.join(", ") : "(none yet)"}.
-- unit: the unit written next to the dose or quantity (ml, g, L or kg), null if not stated.
-- target is the pest, disease or reason (thrips, kulat, tungau...), short, as the farmer said it.
-- method (fertilizer only): foliar = sprayed on leaves, tabur = spread on soil, siram = poured.`;
+- Only fill what the message says. null for anything not stated. Never guess numbers. Use empty lists for "products" and "items" unless the type needs them.
+- time: 24-hour "HH:MM" if a clock time is written ("10AM" -> "10:00", "3pm" -> "15:00", "12.30pm" -> "12:30"), else null.
+- daysAgo: 0 for today / tadi, 1 for semalam, 2 for kelmarin, and so on; null if no day is mentioned.
+- Product names: if it is the same product as one in this list (allowing for typos), use the list name exactly; otherwise tidy capitalisation, without the pack size. Known products: ${products.length ? products.join(", ") : "(none yet)"}.
+- For "supply": quantity is the TOTAL bought and quantityUnit its unit; multiply pack size by number of packs ("2 botol Score 500ml" -> 1000 ml, "Antracol 1KG x3" -> 3 kg). For Baja AB, quantity is the number of SETS and quantityUnit "set" ("BAJA AB 14KG SET 25SET" -> 25 set), and unit "set". unit is how the product is measured: g for powders (WP, WG, SP), ml for liquids (EC, SC, SL), kg for fertilizer, set for Baja AB.
+- For "spray" items: quantity and unit as written for that product ("Daltarin 60ml" -> 60 ml). "Baja daun" / leaf fertilizer is foliar.
+- target: the pest or reason (thrips, kulat, ulat...), short, as he wrote it.`;
 
 export async function parseLogMessage(text: string, catalog: Catalog, today: string): Promise<AiEntry | null> {
   const key = process.env.OPENAI_API_KEY;
@@ -94,7 +107,7 @@ export async function parseLogMessage(text: string, catalog: Catalog, today: str
       body: JSON.stringify({
         model: MODEL,
         reasoning_effort: "none",
-        max_completion_tokens: 400,
+        max_completion_tokens: 600,
         response_format: { type: "json_schema", json_schema: { name: "farm_entry", strict: true, schema: SCHEMA } },
         messages: [
           { role: "system", content: instructions(catalog.products.map((p) => p.name), today) },
@@ -106,31 +119,43 @@ export async function parseLogMessage(text: string, catalog: Catalog, today: str
       console.error("AI request failed:", res.status, await res.text());
       return null;
     }
-    const parsed = JSON.parse((await res.json()).choices[0].message.content) as Record<string, unknown>;
-    if (parsed.type === "products") {
-      const products = (parsed.products as (Omit<NewProduct, "quantity" | "quantityUnit"> & { quantity: number | null; quantityUnit: string | null })[])
-        .filter((p) => p.name.trim())
-        .slice(0, 20)
-        .map(({ quantity, quantityUnit, ...p }) => ({ ...p, ...(quantity && quantityUnit ? { quantity, quantityUnit } : {}) }));
-      return products.length ? { type: "products", products, daysAgo: typeof parsed.daysAgo === "number" ? parsed.daysAgo : 0 } : null;
-    }
-    if (parsed.type === "drip_reading") {
-      const ec = typeof parsed.ec === "number" && parsed.ec >= 0 && parsed.ec <= 20 ? parsed.ec : undefined;
-      const ph = typeof parsed.ph === "number" && parsed.ph >= 0 && parsed.ph <= 14 ? parsed.ph : undefined;
-      if (ec === undefined && ph === undefined) return null;
-      const time = typeof parsed.time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(parsed.time) ? parsed.time : undefined;
-      return { type: "drip_reading", ec, ph, time, daysAgo: typeof parsed.daysAgo === "number" ? parsed.daysAgo : 0 };
-    }
-    if (parsed.type !== "spray" && parsed.type !== "tank_mix" && parsed.type !== "fertilizer") return null;
-    const { type, productName, unit, ...rest } = parsed;
-    delete rest.products;
-    const fields: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rest)) if (v !== null) fields[k] = v;
-    if (typeof productName === "string") fields.productName = productName;
-    if (typeof unit === "string") fields.unit = unit;
-    return { type, fields };
+    return toEntry(JSON.parse((await res.json()).choices[0].message.content));
   } catch (error) {
     console.error("AI parse failed:", error);
     return null;
   }
+}
+
+const num = (v: unknown, max: number) => (typeof v === "number" && v >= 0 && v <= max ? v : undefined);
+const clock = (v: unknown) => (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : undefined);
+
+function toEntry(p: Record<string, unknown>): AiEntry | null {
+  const daysAgo = typeof p.daysAgo === "number" ? p.daysAgo : 0;
+  if (p.type === "supply") {
+    const products = (p.products as (Omit<NewProduct, "quantity" | "quantityUnit"> & { quantity: number | null; quantityUnit: string | null })[])
+      .filter((x) => x.name.trim())
+      .slice(0, 20)
+      .map(({ quantity, quantityUnit, ...x }) => ({ ...x, ...(quantity && quantityUnit ? { quantity, quantityUnit } : {}) }));
+    return products.length ? { type: "supply", products, daysAgo } : null;
+  }
+  if (p.type === "drip") {
+    const e = { litres: num(p.litres, 1_000_000), ec: num(p.ec, 20), ph: num(p.ph, 14), time: clock(p.time) };
+    return e.litres === undefined && e.ec === undefined && e.ph === undefined ? null : { type: "drip", ...e };
+  }
+  if (p.type === "polybag") {
+    const e = { ec: num(p.ec, 20), ph: num(p.ph, 14), time: clock(p.time), period: (p.period ?? undefined) as Period | undefined };
+    return e.ec === undefined && e.ph === undefined ? null : { type: "polybag", ...e };
+  }
+  const fields: Record<string, unknown> = {};
+  for (const k of ["aKg", "bKg", "waterL", "target"]) if (p[k] !== null && p[k] !== undefined) fields[k] = p[k];
+  if (typeof p.daysAgo === "number") fields.daysAgo = p.daysAgo;
+  if (p.type === "stock_ab") return { type: "stock_ab", fields };
+  if (p.type === "spray") {
+    const items = (p.items as { name: string; category: AiItem["category"]; quantity: number | null; unit: string | null }[])
+      .filter((x) => x.name.trim())
+      .slice(0, 10)
+      .map((x) => ({ name: x.name, category: x.category, quantity: x.quantity ?? undefined, unit: x.unit ?? undefined }));
+    return { type: "spray", items, fields };
+  }
+  return null;
 }

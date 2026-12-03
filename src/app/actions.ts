@@ -3,38 +3,36 @@
 import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { addDays, atTime } from "@/lib/dates";
+import { atTime } from "@/lib/dates";
 import { requireMember } from "@/lib/auth";
 import {
   deleteActivityRow,
-  deleteBatchRow,
-  deleteDripReadingRow,
-  deletePhotoLogRow,
   deletePhotoFiles,
+  deletePhotoLogRow,
   deleteProblemRow,
-  deleteProblemUpdateRow,
   deleteProductRow,
-  deleteVarietyRow,
+  deletePurchaseRow,
+  deleteReadingRow,
   photoFileExists,
   readStore,
   saveActivityRow,
-  saveBatchRow,
-  saveDripReadingRow,
   saveProblemRow,
-  saveProblemUpdateRow,
   saveProductRow,
-  saveVarietyRow,
+  savePurchaseRow,
+  saveReadingRow,
   type Store,
 } from "@/lib/db";
+import { safeHarvestOn } from "@/lib/describe";
 import { Fields, type FormState } from "@/lib/form-fields";
-import type { Activity, Batch, Photo, Problem, ProblemUpdate, Product, TankAdditive, Variety } from "@/lib/types";
+import { CATEGORIES, UNITS } from "@/lib/labels";
+import { itemsOf } from "@/lib/stock";
+import { convertQty } from "@/lib/units";
+import type { Activity, Category, Item, Photo, Problem, Product, Reading } from "@/lib/types";
 
 // Server actions can be called directly with a POST, so every one starts with
 // requireMember(); Row Level Security in Supabase is the second line of defence.
 
 const MAX_PHOTOS = 10;
-
-const round2 = (n: number) => Math.round(n * 100) / 100;
 
 function done(path: string): never {
   revalidatePath("/", "layout");
@@ -49,64 +47,53 @@ async function resolvePhotos(f: Fields, existing: Photo[]) {
   if (f.bool("uploading")) f.errors.photos = "Wait for the photos to finish uploading.";
   const keep = new Set(f.list("keepPhotoIds"));
   const added = f.list("newPhotoIds");
-  for (const id of added)
-    if (!(await photoFileExists(id))) f.errors.photos = "A photo didn't upload. Remove it and try again.";
-  const photos: Photo[] = [
-    ...existing.filter((p) => keep.has(p.id)),
-    ...added.map((id) => ({ id, caption: "", url: `/photos/${id}` })),
-  ];
-  if (photos.length > MAX_PHOTOS) f.errors.photos = `Up to ${MAX_PHOTOS} photos per entry.`;
+  for (const id of added) if (!(await photoFileExists(id))) f.errors.photos = "A photo didn't upload. Remove it and try again.";
+  const photos: Photo[] = [...existing.filter((p) => keep.has(p.id)), ...added.map((id) => ({ id, caption: "", url: `/photos/${id}` }))];
+  if (photos.length > MAX_PHOTOS) f.errors.photos = `Up to ${MAX_PHOTOS} photos.`;
   const removed = existing.filter((p) => !keep.has(p.id) && p.url).map((p) => p.id);
   return { photos, removed };
 }
 
 const allPhotoIds = (photos: Photo[]) => photos.filter((p) => p.url).map((p) => p.id);
 
-function resolveBatchIds(f: Fields, store: Store) {
-  const ids = [...new Set(f.list("batchIds"))];
-  if (ids.some((id) => !store.batches.some((b) => b.id === id))) f.errors.batchIds = "A selected batch no longer exists";
-  return ids;
+// Product rows arrive as parallel lists (productId + amount); blank rows are skipped.
+// Amounts are typed in the product's own unit.
+function parseItems(f: Fields, fd: FormData, store: Store, categories: Category[], field: string, label: string): Item[] {
+  const ids = fd.getAll(`${field}ProductId`).map(String);
+  const qtys = fd.getAll(`${field}Qty`).map((v) => String(v).trim().replace(",", "."));
+  const out: Item[] = [];
+  ids.forEach((pid, i) => {
+    const raw = qtys[i] ?? "";
+    if (!pid && !raw) return;
+    const product = store.products.find((p) => p.id === pid && categories.includes(p.category));
+    const qty = Number(raw);
+    if (!product) f.errors[field] = `Choose a ${label} for each row`;
+    else if (!raw || !Number.isFinite(qty) || qty <= 0) f.errors[field] = `Enter an amount for ${product.name}`;
+    else out.push({ productId: product.id, quantity: qty, unit: product.unit });
+  });
+  return out;
 }
 
-function productIdsOfActivity(a: Activity) {
-  if (a.type === "spray") return [a.spray.productId];
-  if (a.type === "fertilizer") return [a.fertilizer.productId];
-  return a.tankMix.additives.map((x) => x.productId);
-}
-
-// ── Activities (spray / tank mix / other baja) ────────────────────────────
+// ── Records: Racun + Foliar, Stock AB ─────────────────────────────────────
 
 export async function saveActivity(_prev: FormState, fd: FormData): Promise<FormState> {
   await requireMember();
   const f = new Fields(fd);
   const id = f.str("id", "Id");
-  const type = f.oneOf("type", "Type", ["spray", "tank_mix", "fertilizer"] as const);
+  const type = f.oneOf("type", "Type", ["spray", "stock_ab"] as const);
   const date = f.date("date", "Date");
   const time = f.time("time", "Time");
-  const problemId = f.str("problemId", "Problem");
   const notes = f.str("notes", "Notes", { max: 2000 });
 
   const store = await readStore();
   const existing = id ? store.activities.find((a) => a.id === id) : undefined;
-  if (id && !existing) return { error: "This entry no longer exists." };
-  if (existing && existing.type !== type) return { error: "An entry's type can't be changed." };
-  if (problemId && !store.problems.some((p) => p.id === problemId))
-    f.errors.problemId = "That problem no longer exists";
-  const batchIds = resolveBatchIds(f, store);
+  if (id && !existing) return { error: "This record no longer exists." };
+  if (existing && existing.type !== type) return { error: "A record's type can't be changed." };
   const { photos, removed } = await resolvePhotos(f, existing?.photos ?? []);
-
-  const findProduct = (category: Product["category"]) => {
-    const pid = f.str("productId", "Product", { required: true });
-    const product = store.products.find((p) => p.id === pid && p.category === category);
-    if (pid && !product) f.errors.productId = "Choose a product from the list";
-    return product;
-  };
 
   const base = {
     id: existing?.id ?? randomUUID(),
     occurredAt: atTime(date ?? "", time ?? ""),
-    batchIds,
-    problemId: problemId || undefined,
     notes,
     rawMessage: existing?.rawMessage,
     photos,
@@ -114,75 +101,27 @@ export async function saveActivity(_prev: FormState, fd: FormData): Promise<Form
 
   let activity: Activity | undefined;
   if (type === "spray") {
-    const product = findProduct("pesticide");
-    const dose = f.num("dosePerTank", "Dose per tong", { required: true, positive: true });
-    const tankSize = f.num("tankSizeL", "Tank size", { required: true, positive: true, max: 2000 });
-    const tanks = f.num("tanks", "Number of tong", { required: true, positive: true, max: 1000 });
-    const target = f.str("target", "Target / reason", { required: true, max: 200 });
-    const weather = f.str("weather", "Weather", { max: 100 });
+    const items = parseItems(f, fd, store, ["racun", "foliar"], "item", "product");
+    if (f.ok && items.length === 0) f.errors.item = "Add at least one racun or foliar";
+    const waterL = f.num("waterL", "Water", { positive: true, max: 100_000 });
+    const target = f.str("target", "Pest / reason", { max: 200 });
     if (!f.ok) return f.state();
-    activity = {
-      ...base,
-      type,
-      spray: {
-        productId: product!.id,
-        dosePerTank: dose!,
-        doseUnit: product!.unit,
-        tankSizeL: tankSize!,
-        tanks: tanks!,
-        totalQty: round2(dose! * tanks!),
-        target: target!,
-        weather: weather ?? "",
-        safeHarvestOn: addDays(date!, product!.phiDays ?? 0),
-      },
-    };
-  } else if (type === "tank_mix") {
-    const aAmount = f.num("aAmount", "A amount", { required: true, positive: true });
-    const bAmount = f.num("bAmount", "B amount", { required: true, positive: true });
-    const abUnit = f.oneOf("abUnit", "Unit", ["L", "ml", "kg", "g"] as const);
-    const waterL = f.num("waterL", "Water in tank", { required: true, positive: true, max: 100_000 });
-    const ec = f.num("ec", "EC", { max: 20 });
-    const ph = f.num("ph", "pH", { max: 14 });
-    const additives = parseAdditives(f, fd, store);
+    activity = { ...base, type, spray: { items, waterL, target, safeHarvestOn: safeHarvestOn(date!, items, store.products) } };
+  } else if (type === "stock_ab") {
+    const productId = f.str("abProductId", "Baja AB");
+    if (productId && !store.products.some((p) => p.id === productId && p.category === "baja_ab")) f.errors.abProductId = "Choose a Baja AB from the list";
+    const aKg = f.num("aKg", "A", { required: true, positive: true, max: 1000 });
+    const bKg = f.num("bKg", "B", { required: true, positive: true, max: 1000 });
+    const waterL = f.num("waterL", "Water per tank", { required: true, positive: true, max: 100_000 });
+    const extras = parseItems(f, fd, store, ["baja_tambahan"], "extra", "Baja Tambahan");
     if (!f.ok) return f.state();
-    activity = {
-      ...base,
-      type,
-      tankMix: { aAmount: aAmount!, bAmount: bAmount!, abUnit: abUnit!, waterL: waterL!, ec, ph, additives },
-    };
-  } else if (type === "fertilizer") {
-    const product = findProduct("fertilizer");
-    const quantity = f.num("quantity", "Quantity", { required: true, positive: true });
-    const method = f.oneOf("method", "Method", ["foliar", "tabur", "siram", "other"] as const);
-    if (!f.ok) return f.state();
-    activity = {
-      ...base,
-      type,
-      fertilizer: { productId: product!.id, quantity: quantity!, unit: product!.unit, method: method! },
-    };
+    activity = { ...base, type, stockAb: { productId: productId || undefined, aKg: aKg!, bKg: bKg!, waterL: waterL!, extras } };
   }
   if (!f.ok || !activity) return f.state();
 
   await saveActivityRow(activity);
   await deletePhotoFiles(removed);
   done(`/entries/${activity.id}`);
-}
-
-// Extra fertilizer rows in a tank mix arrive as parallel lists; blank rows are skipped.
-function parseAdditives(f: Fields, fd: FormData, store: Store): TankAdditive[] {
-  const ids = fd.getAll("additiveProductId").map(String);
-  const qtys = fd.getAll("additiveQty").map((v) => String(v).trim().replace(",", "."));
-  const out: TankAdditive[] = [];
-  ids.forEach((pid, i) => {
-    const raw = qtys[i] ?? "";
-    if (!pid && !raw) return;
-    const product = store.products.find((p) => p.id === pid && p.category === "fertilizer");
-    const qty = Number(raw);
-    if (!product) f.errors.additives = "Choose a product for each extra fertilizer row";
-    else if (!raw || !Number.isFinite(qty) || qty <= 0) f.errors.additives = `Enter an amount for ${product.name}`;
-    else out.push({ productId: product.id, quantity: qty, unit: product.unit });
-  });
-  return out;
 }
 
 export async function deleteActivity(fd: FormData) {
@@ -194,25 +133,35 @@ export async function deleteActivity(fd: FormData) {
   done("/timeline");
 }
 
-// ── Drip readings (EC / pH at the drip line) ──────────────────────────────
+// ── Records: daily drip, polybag ──────────────────────────────────────────
 
-export async function saveDripReading(_prev: FormState, fd: FormData): Promise<FormState> {
+export async function saveReading(_prev: FormState, fd: FormData): Promise<FormState> {
   await requireMember();
   const f = new Fields(fd);
+  const id = f.str("id", "Id");
+  const kind = f.oneOf("kind", "Type", ["drip", "polybag"] as const);
   const date = f.date("date", "Date");
   const time = f.time("time", "Time");
+  const litres = kind === "drip" ? f.num("litres", "Litres", { positive: true, max: 1_000_000 }) : undefined;
+  const period = kind === "polybag" ? f.oneOf("period", "Morning or evening", ["morning", "evening"] as const) : undefined;
   const ec = f.num("ec", "EC", { max: 20 });
   const ph = f.num("ph", "pH", { max: 14 });
-  if (f.ok && ec === undefined && ph === undefined) f.errors.reading = "Enter the EC, the pH, or both.";
+  if (f.ok && ec === undefined && ph === undefined && litres === undefined)
+    f.errors.reading = kind === "drip" ? "Enter the litres, EC or pH." : "Enter the EC, the pH, or both.";
+  const store = await readStore();
+  const existing = id ? store.readings.find((r) => r.id === id) : undefined;
+  if (id && !existing) return { error: "This reading no longer exists." };
   if (!f.ok) return f.state();
-  await saveDripReadingRow({ id: randomUUID(), occurredAt: atTime(date!, time!), ec, ph });
-  done("/timeline?type=drip");
+  const reading: Reading = { id: existing?.id ?? randomUUID(), kind: kind!, occurredAt: atTime(date!, time!), litres, period, ec, ph, rawMessage: existing?.rawMessage };
+  await saveReadingRow(reading);
+  done(`/timeline?type=${kind}`);
 }
 
-export async function deleteDripReading(fd: FormData) {
+export async function deleteReading(fd: FormData) {
   await requireMember();
-  await deleteDripReadingRow(String(fd.get("id") ?? ""));
-  done("/timeline?type=drip");
+  const kind = String(fd.get("kind") ?? "");
+  await deleteReadingRow(String(fd.get("id") ?? ""));
+  done(kind === "drip" || kind === "polybag" ? `/timeline?type=${kind}` : "/timeline");
 }
 
 export async function deletePhotoLog(fd: FormData) {
@@ -221,57 +170,24 @@ export async function deletePhotoLog(fd: FormData) {
   const log = (await readStore()).photoLogs.find((p) => p.id === id);
   await deletePhotoLogRow(id);
   await deletePhotoFiles(log ? [log.photoId] : []);
-  done("/timeline?type=photo");
+  done("/timeline");
 }
 
-// ── Problems ──────────────────────────────────────────────────────────────
-
-const PARTS = ["leaf", "stem", "root", "flower", "fruit", "whole plant"] as const;
-const CAUSES = ["pest", "disease", "nutrient", "water", "weather", "unknown"] as const;
+// ── Records: problem ──────────────────────────────────────────────────────
 
 export async function saveProblem(_prev: FormState, fd: FormData): Promise<FormState> {
   await requireMember();
   const f = new Fields(fd);
   const id = f.str("id", "Id");
-  const title = f.str("title", "Title", { required: true, max: 120 });
-  const symptoms = f.str("symptoms", "Symptoms", { max: 2000 });
-  const affectedPart = f.oneOf("affectedPart", "Affected part", PARTS);
-  const severity = f.oneOf("severity", "Severity", ["low", "medium", "high"] as const);
-  const causeKind = f.oneOf("causeKind", "Cause type", CAUSES);
-  const suspectedCause = f.str("suspectedCause", "Suspected cause", { max: 200 });
-  const foundOn = f.date("foundOn", "Date found");
-  const batchId = f.str("batchId", "Batch");
-  const tags = [
-    ...new Set(
-      (f.str("tags", "Tags", { max: 500 }) ?? "")
-        .split(",")
-        .map((t) => t.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  ].slice(0, 15);
-
+  const title = f.str("title", "What's wrong", { required: true, max: 300 });
+  const solution = f.str("solution", "Solution", { max: 2000 });
+  const foundOn = f.date("foundOn", "Date");
   const store = await readStore();
   const existing = id ? store.problems.find((p) => p.id === id) : undefined;
   if (id && !existing) return { error: "This problem no longer exists." };
-  if (batchId && !store.batches.some((b) => b.id === batchId)) f.errors.batchId = "That batch no longer exists";
-  if (existing?.resolvedOn && foundOn && foundOn > existing.resolvedOn)
-    f.errors.foundOn = "Can't be after the day it was closed";
   const { photos, removed } = await resolvePhotos(f, existing?.photos ?? []);
   if (!f.ok) return f.state();
-
-  const problem: Problem = {
-    ...(existing ?? { id: randomUUID(), status: "open", updates: [] }),
-    title: title!,
-    symptoms: symptoms ?? "",
-    affectedPart: affectedPart!,
-    severity: severity!,
-    causeKind: causeKind!,
-    suspectedCause: suspectedCause ?? "Unknown",
-    tags,
-    foundOn: foundOn!,
-    batchId: batchId || undefined,
-    photos,
-  };
+  const problem: Problem = { id: existing?.id ?? randomUUID(), title: title!, solution, foundOn: foundOn!, photos, rawMessage: existing?.rawMessage };
   await saveProblemRow(problem);
   await deletePhotoFiles(removed);
   done(`/problems/${problem.id}`);
@@ -281,243 +197,82 @@ export async function deleteProblem(fd: FormData) {
   await requireMember();
   const id = String(fd.get("id") ?? "");
   const p = (await readStore()).problems.find((x) => x.id === id);
-  // Updates cascade; linked entries stay, with the problem link cleared.
   await deleteProblemRow(id);
-  await deletePhotoFiles(p ? [...allPhotoIds(p.photos), ...p.updates.flatMap((u) => allPhotoIds(u.photos))] : []);
+  await deletePhotoFiles(p ? allPhotoIds(p.photos) : []);
   done("/problems");
 }
 
-export async function addProblemUpdate(_prev: FormState, fd: FormData): Promise<FormState> {
+// ── Main Supplies ─────────────────────────────────────────────────────────
+
+export async function savePurchase(_prev: FormState, fd: FormData): Promise<FormState> {
   await requireMember();
   const f = new Fields(fd);
-  const problemId = f.str("problemId", "Problem", { required: true });
-  const kind = f.oneOf("kind", "Type", ["followup", "action"] as const);
-  const body = f.str("body", "Note", { max: 2000 });
-  const date = f.date("date", "Date");
-  const time = f.time("time", "Time");
-  const store = await readStore();
-  const problem = store.problems.find((p) => p.id === problemId);
-  if (!problem) return { error: "This problem no longer exists." };
-  const { photos } = await resolvePhotos(f, []);
-  if (!body && photos.length === 0) f.errors.body = "Write a note or add a photo";
-  if (!f.ok) return f.state();
-
-  const update: ProblemUpdate = {
-    id: randomUUID(),
-    kind: kind!,
-    body: body ?? "",
-    occurredAt: atTime(date!, time!),
-    photos,
-  };
-  await saveProblemUpdateRow(problemId!, update);
-  revalidatePath("/", "layout");
-  return { savedAt: Date.now() };
-}
-
-export async function deleteProblemUpdate(fd: FormData) {
-  await requireMember();
-  const problemId = String(fd.get("problemId") ?? "");
-  const updateId = String(fd.get("updateId") ?? "");
-  const u = (await readStore()).problems.find((x) => x.id === problemId)?.updates.find((x) => x.id === updateId);
-  if (!u) return;
-  await deleteProblemUpdateRow(updateId);
-  await deletePhotoFiles(allPhotoIds(u.photos));
-  revalidatePath("/", "layout");
-}
-
-export async function closeProblem(_prev: FormState, fd: FormData): Promise<FormState> {
-  await requireMember();
-  const f = new Fields(fd);
-  const problemId = f.str("problemId", "Problem", { required: true });
-  const outcome = f.oneOf("outcome", "Result", ["solved", "partly", "not_solved"] as const);
-  const lesson = f.str("lesson", "What you learned", { required: true, max: 2000 });
-  const resolvedOn = f.date("resolvedOn", "Date closed");
-  const store = await readStore();
-  const problem = store.problems.find((p) => p.id === problemId);
-  if (!problem) return { error: "This problem no longer exists." };
-  if (resolvedOn && resolvedOn < problem.foundOn) f.errors.resolvedOn = "Can't be before the day it was found";
-  if (!f.ok) return f.state();
-  await saveProblemRow({ ...problem, status: "resolved", outcome, lesson, resolvedOn });
-  done(`/problems/${problemId}`);
-}
-
-export async function reopenProblem(fd: FormData) {
-  await requireMember();
-  const problemId = String(fd.get("problemId") ?? "");
-  const problem = (await readStore()).problems.find((x) => x.id === problemId);
-  if (problem) await saveProblemRow({ ...problem, status: "open", outcome: undefined, resolvedOn: undefined });
-  done(`/problems/${problemId}`);
-}
-
-// ── Planting batches & varieties ──────────────────────────────────────────
-
-// Each date in a batch must come on or after the ones before it.
-const BATCH_DATES = [
-  ["sownOn", "Seeds sown"],
-  ["transplantedOn", "Transplanted"],
-  ["firstFlowerOn", "First flowers"],
-  ["firstHarvestOn", "First harvest"],
-  ["endedOn", "Crop ended"],
-] as const;
-
-function checkDateOrder(f: Fields, dates: Partial<Record<(typeof BATCH_DATES)[number][0], string>>) {
-  let prev: { date: string; label: string } | undefined;
-  for (const [key, label] of BATCH_DATES) {
-    const d = dates[key];
-    if (!d) continue;
-    if (prev && d < prev.date) f.errors[key] ??= `Can't be before "${prev.label}"`;
-    prev = { date: d, label };
-  }
-}
-
-export async function saveBatch(_prev: FormState, fd: FormData): Promise<FormState> {
-  await requireMember();
-  const f = new Fields(fd);
-  const id = f.str("id", "Id");
-  const name = f.str("name", "Batch name", { required: true, max: 80 });
-  const varietyId = f.str("varietyId", "Variety");
-  const dates = Object.fromEntries(BATCH_DATES.map(([key, label]) => [key, f.optDate(key, label)])) as Partial<
-    Record<(typeof BATCH_DATES)[number][0], string>
-  >;
-  const seedsCount = f.num("seedsCount", "Seeds", { int: true });
-  const polybagsCount = f.num("polybagsCount", "Polybags", { int: true });
-  const notes = f.str("notes", "Notes", { max: 2000 });
-  if (!dates.sownOn && !dates.transplantedOn) f.errors.sownOn ??= "Enter the sowing date or the transplant date";
-  checkDateOrder(f, dates);
-
-  const store = await readStore();
-  const existing = id ? store.batches.find((b) => b.id === id) : undefined;
-  if (id && !existing) return { error: "This batch no longer exists." };
-  if (varietyId && !store.varieties.some((v) => v.id === varietyId)) f.errors.varietyId = "Choose a variety from the list";
-  if (name && store.batches.some((b) => b.id !== id && b.name.toLowerCase() === name.toLowerCase()))
-    f.errors.name = "A batch with this name already exists";
-  const { photos, removed } = await resolvePhotos(f, existing?.photos ?? []);
-  if (!f.ok) return f.state();
-
-  const batch: Batch = {
-    id: existing?.id ?? randomUUID(),
-    name: name!,
-    varietyId: varietyId || undefined,
-    ...dates,
-    seedsCount,
-    polybagsCount,
-    notes,
-    photos,
-  };
-  await saveBatchRow(batch);
-  await deletePhotoFiles(removed);
-  done(`/batches/${batch.id}`);
-}
-
-const MILESTONE_FIELD = { flower: "firstFlowerOn", harvest: "firstHarvestOn", end: "endedOn" } as const;
-
-export async function markBatchMilestone(_prev: FormState, fd: FormData): Promise<FormState> {
-  await requireMember();
-  const f = new Fields(fd);
-  const batchId = f.str("batchId", "Batch", { required: true });
-  const milestone = f.oneOf("milestone", "Milestone", ["flower", "harvest", "end"] as const);
+  const productId = f.str("productId", "Product", { required: true });
+  const quantity = f.num("quantity", "Amount", { required: true, positive: true });
+  const unit = f.str("unit", "Unit", { required: true });
   const date = f.date("date", "Date");
   const store = await readStore();
-  const batch = store.batches.find((b) => b.id === batchId);
-  if (!batch) return { error: "This batch no longer exists." };
+  const product = store.products.find((p) => p.id === productId);
+  if (productId && !product) f.errors.productId = "Choose a product from the list";
+  const qty = product && quantity && unit ? convertQty(quantity, unit, product.unit) : undefined;
+  if (product && quantity && unit && qty === undefined) f.errors.unit = `${product.name} is measured in ${product.unit}`;
   if (!f.ok) return f.state();
-  const field = MILESTONE_FIELD[milestone!];
-  const next = { ...batch, [field]: date };
-  checkDateOrder(f, next);
-  if (!f.ok) return { error: Object.values(f.errors)[0] };
-  await saveBatchRow(next);
-  done(`/batches/${batchId}`);
+  await savePurchaseRow({ id: randomUUID(), productId: product!.id, quantity: qty!, unit: product!.unit, occurredAt: atTime(date!, "08:00"), groupId: randomUUID() });
+  done(`/supplies/${product!.id}`);
 }
 
-export async function deleteBatch(fd: FormData) {
+export async function deletePurchase(fd: FormData) {
   await requireMember();
   const id = String(fd.get("id") ?? "");
-  const b = (await readStore()).batches.find((x) => x.id === id);
-  // The database drops the batch from entries and problems.
-  await deleteBatchRow(id);
-  await deletePhotoFiles(b ? allPhotoIds(b.photos) : []);
-  done("/batches");
+  const p = (await readStore()).purchases.find((x) => x.id === id);
+  await deletePurchaseRow(id);
+  done(p ? `/supplies/${p.productId}` : "/supplies");
 }
 
-export async function saveVariety(_prev: FormState, fd: FormData): Promise<FormState> {
-  await requireMember();
-  const f = new Fields(fd);
-  const id = f.str("id", "Id");
-  const name = f.str("name", "Variety name", { required: true, max: 80 });
-  const day = (key: string, label: string) => f.num(key, label, { int: true, max: 400 });
-  const variety: Omit<Variety, "id"> = {
-    name: name ?? "",
-    daysSowToTransplant: day("daysSowToTransplant", "Days to transplant"),
-    daysTransplantToFlower: day("daysTransplantToFlower", "Days to flowering"),
-    daysTransplantToHarvest: day("daysTransplantToHarvest", "Days to first harvest"),
-    harvestSeasonDays: day("harvestSeasonDays", "Harvest season"),
-    notes: f.str("notes", "Notes", { max: 1000 }),
-  };
-  const returnTo = safeReturn(f.str("returnTo", "Return"));
-  const store = await readStore();
-  const existing = id ? store.varieties.find((v) => v.id === id) : undefined;
-  if (id && !existing) return { error: "This variety no longer exists." };
-  if (name && store.varieties.some((v) => v.id !== id && v.name.toLowerCase() === name.toLowerCase()))
-    f.errors.name = "A variety with this name already exists";
-  if (!f.ok) return f.state();
-
-  const saved: Variety = { id: existing?.id ?? randomUUID(), ...variety };
-  await saveVarietyRow(saved);
-  done(returnTo ? `${returnTo}${returnTo.includes("?") ? "&" : "?"}variety=${saved.id}` : "/varieties");
-}
-
-export async function deleteVariety(fd: FormData) {
-  await requireMember();
-  const id = String(fd.get("id") ?? "");
-  if (!(await readStore()).batches.some((b) => b.varietyId === id)) await deleteVarietyRow(id);
-  done("/varieties");
-}
-
-// ── Products ──────────────────────────────────────────────────────────────
+const productUsed = (store: Store, id: string) =>
+  store.activities.some((a) => itemsOf(a).some((x) => x.productId === id) || (a.type === "stock_ab" && a.stockAb.productId === id));
 
 export async function saveProduct(_prev: FormState, fd: FormData): Promise<FormState> {
   await requireMember();
   const f = new Fields(fd);
   const id = f.str("id", "Id");
   const name = f.str("name", "Name", { required: true, max: 100 });
-  const category = f.oneOf("category", "Category", ["pesticide", "fertilizer"] as const);
-  const subtype = f.str("subtype", "Type", { required: true, max: 60 });
-  const activeIngredient = f.str("activeIngredient", "Active ingredient", { max: 100 });
-  const npk = f.str("npk", "NPK", { max: 40 });
-  const unit = f.oneOf("unit", "Unit", ["ml", "L", "g", "kg", "karung", "pcs"] as const);
-  const phiDays = category === "pesticide" ? f.num("phiDays", "Waiting period", { int: true, max: 365 }) : undefined;
+  const category = f.oneOf("category", "Category", CATEGORIES);
+  const unit = category === "baja_ab" ? "set" : f.oneOf("unit", "Unit", UNITS);
+  const activeIngredient = category === "racun" ? f.str("activeIngredient", "Active ingredient", { max: 100 }) : undefined;
+  const phiDays = category === "racun" ? f.num("phiDays", "Waiting period", { int: true, max: 365 }) : undefined;
   const notes = f.str("notes", "Notes", { max: 1000 });
   const returnTo = safeReturn(f.str("returnTo", "Return"));
 
   const store = await readStore();
   const existing = id ? store.products.find((p) => p.id === id) : undefined;
   if (id && !existing) return { error: "This product no longer exists." };
-  if (name && store.products.some((p) => p.id !== id && p.name.toLowerCase() === name.toLowerCase()))
-    f.errors.name = "A product with this name already exists";
-  const used = existing && store.activities.some((a) => productIdsOfActivity(a).includes(existing.id));
-  if (used && category !== existing.category) f.errors.category = "Already used in entries, so the category can't change";
-  if (used && unit !== existing.unit) f.errors.unit = "Already used in entries, so the unit can't change";
+  if (name && store.products.some((p) => p.id !== id && p.name.toLowerCase() === name.toLowerCase())) f.errors.name = "A product with this name already exists";
+  const used = existing && (productUsed(store, existing.id) || store.purchases.some((p) => p.productId === existing.id));
+  // Racun and foliar can swap (both are sprayed); other changes would break the records.
+  const sprayed = (c?: Category) => c === "racun" || c === "foliar";
+  if (used && category !== existing.category && !(sprayed(category) && sprayed(existing.category)))
+    f.errors.category = "Already in records, so it can only switch between Racun and Foliar";
+  if (used && unit && convertQty(1, unit, existing.unit) === undefined) f.errors.unit = `Already in records: use ${existing.unit} or a matching unit`;
   if (!f.ok) return f.state();
 
   const product: Product = {
     id: existing?.id ?? randomUUID(),
     name: name!,
     category: category!,
-    subtype: subtype!,
-    activeIngredient: category === "pesticide" ? activeIngredient : undefined,
-    npk: category === "fertilizer" ? npk : undefined,
-    unit: unit!,
+    unit: used ? existing.unit : unit!,
+    activeIngredient,
     phiDays,
     notes,
   };
   await saveProductRow(product);
-  done(returnTo ? `${returnTo}${returnTo.includes("?") ? "&" : "?"}product=${product.id}` : `/products/${product.id}`);
+  done(returnTo ? `${returnTo}${returnTo.includes("?") ? "&" : "?"}product=${product.id}` : `/supplies/${product.id}`);
 }
 
 export async function deleteProduct(fd: FormData) {
   await requireMember();
   const id = String(fd.get("id") ?? "");
-  if (!(await readStore()).activities.some((a) => productIdsOfActivity(a).includes(id))) await deleteProductRow(id);
-  done("/products");
+  const store = await readStore();
+  if (!productUsed(store, id) && !store.purchases.some((p) => p.productId === id)) await deleteProductRow(id);
+  done("/supplies");
 }
-

@@ -1,16 +1,17 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { ArrowLeft, MessageSquareText, Pencil, Sprout, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Pencil } from "lucide-react";
 import { PhotoGallery } from "@/components/photo-tile";
-import { ButtonLink, Card, Field, PageSkeleton, StatusBadge, TypeBadge, TypeIcon } from "@/components/ui";
-import { STAGE_META } from "@/lib/batches";
-import { getActivity, getBatches, getProblem, getProducts, getToday } from "@/lib/data";
+import { ButtonLink, Card, Field, PageSkeleton, RawMessage, TypeIcon } from "@/components/ui";
+import { getActivity, getProducts, getToday } from "@/lib/data";
 import { dayKey, formatFull, formatLong, formatTime, relativeDay } from "@/lib/dates";
 import { describeActivity } from "@/lib/describe";
-import { FERT_METHOD_LABEL } from "@/lib/entry-meta";
+import { ENTRY_META } from "@/lib/entry-meta";
 import { formatQty } from "@/lib/format";
-import type { Activity, Product } from "@/lib/types";
+import { CATEGORY_LABEL } from "@/lib/labels";
+import { friendlyQty } from "@/lib/units";
+import type { Activity, Item, Product } from "@/lib/types";
 
 export default function EntryPage(props: PageProps<"/entries/[id]">) {
   return (
@@ -24,14 +25,7 @@ async function EntryDetail({ params }: { params: PageProps<"/entries/[id]">["par
   const { id } = await params;
   const activity = await getActivity(id);
   if (!activity) notFound();
-
-  const [today, products, problem, batches] = await Promise.all([
-    getToday(),
-    getProducts(),
-    activity.problemId ? getProblem(activity.problemId) : Promise.resolve(undefined),
-    getBatches(),
-  ]);
-  const linkedBatches = batches.filter((b) => activity.batchIds.includes(b.batch.id));
+  const [today, products] = await Promise.all([getToday(), getProducts()]);
   const { title } = describeActivity(activity, products);
   const key = dayKey(activity.occurredAt);
 
@@ -49,43 +43,13 @@ async function EntryDetail({ params }: { params: PageProps<"/entries/[id]">["par
       <header className="flex items-center gap-4">
         <TypeIcon type={activity.type} size="lg" />
         <div className="min-w-0">
-          <TypeBadge type={activity.type} />
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight">{title}</h1>
+          <p className="text-sm font-medium text-ink-2">{ENTRY_META[activity.type].label}</p>
+          <h1 className="mt-0.5 text-2xl font-semibold tracking-tight">{title}</h1>
           <p className="text-[15px] text-ink-2">
             {formatFull(key)} · {formatTime(activity.occurredAt)} ({relativeDay(key, today).toLowerCase()})
           </p>
         </div>
       </header>
-
-      {linkedBatches.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm text-ink-2">For</span>
-          {linkedBatches.map((b) => (
-            <Link
-              key={b.batch.id}
-              href={`/batches/${b.batch.id}`}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-accent-soft px-3 text-[13px] font-medium text-accent"
-            >
-              <Sprout className="size-4" /> {b.batch.name}
-              <span className="font-normal text-muted">· {STAGE_META[b.info.stage].label}</span>
-            </Link>
-          ))}
-        </div>
-      )}
-
-      {problem && (
-        <Link
-          href={`/problems/${problem.id}`}
-          className="flex items-center gap-3 rounded-2xl border border-problem/30 bg-problem-soft p-3.5 transition-colors hover:border-problem/60"
-        >
-          <TriangleAlert className="size-5 shrink-0 text-problem" />
-          <div className="min-w-0 flex-1">
-            <p className="text-xs text-ink-2">Done for problem</p>
-            <p className="truncate text-[15px] font-medium">{problem.title}</p>
-          </div>
-          <StatusBadge problem={problem} />
-        </Link>
-      )}
 
       <Card className="p-4">
         <dl className="grid grid-cols-2 gap-x-4 gap-y-4">
@@ -99,41 +63,48 @@ async function EntryDetail({ params }: { params: PageProps<"/entries/[id]">["par
       </Card>
 
       <PhotoGallery photos={activity.photos} />
-
-      {activity.rawMessage && (
-        <Card className="p-4">
-          <p className="flex items-center gap-2 text-xs uppercase tracking-wide text-muted">
-            <MessageSquareText className="size-4" /> Original Telegram message
-          </p>
-          <p className="mt-2 inline-block rounded-2xl rounded-tl-sm bg-surface-2 px-3.5 py-2 text-[15px]">
-            {activity.rawMessage}
-          </p>
-        </Card>
-      )}
+      {activity.rawMessage && <RawMessage text={activity.rawMessage} />}
     </div>
+  );
+}
+
+function Items({ items, products }: { items: Item[]; products: Product[] }) {
+  if (items.length === 0) return <>None</>;
+  return (
+    <>
+      {items.map((x, i) => {
+        const p = products.find((y) => y.id === x.productId);
+        return (
+          <span key={i} className="block">
+            {p ? (
+              <Link href={`/supplies/${p.id}`} className="text-accent hover:underline">
+                {p.name}
+              </Link>
+            ) : (
+              "Unknown product"
+            )}{" "}
+            {friendlyQty(x.quantity, x.unit)}
+            {p && <span className="text-muted"> · {CATEGORY_LABEL[p.category]}</span>}
+          </span>
+        );
+      })}
+    </>
   );
 }
 
 function Details({ activity, products, today }: { activity: Activity; products: Product[]; today: string }) {
   if (activity.type === "spray") {
     const s = activity.spray;
-    const p = products.find((x) => x.id === s.productId);
     const safeNow = s.safeHarvestOn <= today;
     return (
       <>
-        <Field label="Product">
-          {p ? <Link href={`/products/${p.id}`} className="text-accent hover:underline">{p.name}</Link> : "—"}
-        </Field>
-        <Field label="Type">{p?.subtype}</Field>
-        <Field label="Active ingredient">{p?.activeIngredient}</Field>
-        <Field label="Target">{s.target}</Field>
-        <Field label="Dosage">
-          {formatQty(s.dosePerTank, s.doseUnit)} per {s.tankSizeL} L tong
-        </Field>
-        <Field label="Tanks">{s.tanks} tong</Field>
-        <Field label="Total used">{formatQty(s.totalQty, s.doseUnit)}</Field>
-        <Field label="Weather">{s.weather}</Field>
-        <Field label="Waiting period">{p?.phiDays ?? 0} days</Field>
+        <div className="col-span-2">
+          <Field label="Mixed together">
+            <Items items={s.items} products={products} />
+          </Field>
+        </div>
+        <Field label="Water">{s.waterL !== undefined ? formatQty(s.waterL, "L") : undefined}</Field>
+        <Field label="Pest / reason">{s.target}</Field>
         <div className="col-span-2">
           <Field label="Safe to harvest from">
             <span className={safeNow ? "text-good-ink" : "font-medium text-warn-ink"}>
@@ -144,43 +115,23 @@ function Details({ activity, products, today }: { activity: Activity; products: 
       </>
     );
   }
-  if (activity.type === "fertilizer") {
-    const f = activity.fertilizer;
-    const p = products.find((x) => x.id === f.productId);
-    return (
-      <>
-        <Field label="Product">
-          {p ? <Link href={`/products/${p.id}`} className="text-accent hover:underline">{p.name}</Link> : "—"}
-        </Field>
-        <Field label="Type">{p?.subtype}</Field>
-        <Field label="NPK">{p?.npk}</Field>
-        <Field label="Quantity">{formatQty(f.quantity, f.unit)}</Field>
-        <Field label="Method">{FERT_METHOD_LABEL[f.method]}</Field>
-      </>
-    );
-  }
-  const t = activity.tankMix;
+  const t = activity.stockAb;
+  const ab = products.find((p) => p.id === t.productId);
   return (
     <>
-      <Field label="A">{formatQty(t.aAmount, t.abUnit)}</Field>
-      <Field label="B">{formatQty(t.bAmount, t.abUnit)}</Field>
-      <Field label="Water in tank">{formatQty(t.waterL, "L")}</Field>
-      <Field label="AB per 1000 L">{formatQty(((t.aAmount + t.bAmount) / t.waterL) * 1000, t.abUnit)}</Field>
-      <Field label="EC">{t.ec !== undefined ? `${t.ec} mS/cm` : undefined}</Field>
-      <Field label="pH">{t.ph}</Field>
+      <Field label="A">{formatQty(t.aKg, "kg")}</Field>
+      <Field label="B">{formatQty(t.bKg, "kg")}</Field>
+      <Field label="Water each tank">{formatQty(t.waterL, "L")}</Field>
+      <Field label="From stock">
+        {ab ? (
+          <Link href={`/supplies/${ab.id}`} className="text-accent hover:underline">
+            {ab.name}
+          </Link>
+        ) : undefined}
+      </Field>
       <div className="col-span-2">
-        <Field label="Extra fertilizer added">
-          {t.additives.length === 0
-            ? "None"
-            : t.additives.map((x, i) => {
-                const p = products.find((y) => y.id === x.productId);
-                return (
-                  <span key={i} className="block">
-                    {p ? <Link href={`/products/${p.id}`} className="text-accent hover:underline">{p.name}</Link> : "Unknown product"}{" "}
-                    {formatQty(x.quantity, x.unit)}
-                  </span>
-                );
-              })}
+        <Field label="Baja Tambahan in A">
+          <Items items={t.extras} products={products} />
         </Field>
       </div>
     </>

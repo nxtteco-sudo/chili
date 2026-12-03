@@ -14,6 +14,8 @@ async function main() {
   await bot.api.setWebhook(`${base.replace(/\/$/, "")}/api/telegram`, {
     secret_token: secret,
     allowed_updates: ["message", "callback_query"],
+    // One update at a time, so the photos of an album can't overwrite each other's place in a flow.
+    max_connections: 1,
     drop_pending_updates: true,
   });
   console.log(await bot.api.getWebhookInfo());

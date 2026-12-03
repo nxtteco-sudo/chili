@@ -26,3 +26,17 @@ export function friendlyQty(qty: number, unit: string): string {
   if (unit === "g" && Math.abs(qty) >= 1000) return formatQty(qty / 1000, "kg");
   return formatQty(qty, unit);
 }
+
+// "1L", "500 ml", "2,5 kg", "20" → number and (optional) unit.
+export function parseAmount(text: string): { qty: number; unit?: string } | undefined {
+  const m = text
+    .trim()
+    .replace(",", ".")
+    .match(/^(\d+(?:\.\d+)?)\s*(ml|mL|l|L|liter|litre|g|gm|gram|kg|set|sets)?\.?$/i);
+  if (!m) return undefined;
+  const qty = Number(m[1]);
+  if (!Number.isFinite(qty) || qty <= 0) return undefined;
+  const raw = m[2]?.toLowerCase();
+  const unit = !raw ? undefined : raw === "l" || raw.startsWith("lit") ? "L" : raw === "gm" || raw === "gram" ? "g" : raw.startsWith("set") ? "set" : raw;
+  return { qty, unit };
+}

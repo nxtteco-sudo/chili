@@ -1,26 +1,18 @@
-import { Droplets, Leaf, SprayCan, TriangleAlert, type LucideIcon } from "lucide-react";
-import type { EntryType, Outcome, Problem } from "./types";
+import { Droplet, FlaskConical, Package, SprayCan, Sprout, TriangleAlert, type LucideIcon } from "lucide-react";
+import { RECORD_LABEL, RECORD_MALAY } from "./labels";
+import type { RecordKind } from "./types";
 
-export const ENTRY_META: Record<
-  EntryType,
-  { label: string; malay: string; icon: LucideIcon; dot: string; soft: string; text: string }
-> = {
-  spray: { label: "Spray", malay: "Racun", icon: SprayCan, dot: "bg-spray", soft: "bg-spray-soft", text: "text-spray" },
-  tank_mix: { label: "Tank mix", malay: "Campur tangki AB", icon: Droplets, dot: "bg-water", soft: "bg-water-soft", text: "text-water" },
-  fertilizer: { label: "Other baja", malay: "Baja lain", icon: Leaf, dot: "bg-baja", soft: "bg-baja-soft", text: "text-baja" },
-  problem: { label: "Problem", malay: "Masalah", icon: TriangleAlert, dot: "bg-problem", soft: "bg-problem-soft", text: "text-problem" },
+type Meta = { label: string; malay: string; icon: LucideIcon; dot: string; soft: string; text: string };
+
+const look: Record<RecordKind, Omit<Meta, "label" | "malay">> = {
+  supply: { icon: Package, dot: "bg-accent", soft: "bg-accent-soft", text: "text-accent" },
+  stock_ab: { icon: FlaskConical, dot: "bg-baja", soft: "bg-baja-soft", text: "text-baja" },
+  drip: { icon: Droplet, dot: "bg-water", soft: "bg-water-soft", text: "text-water" },
+  polybag: { icon: Sprout, dot: "bg-good", soft: "bg-good-soft", text: "text-good" },
+  spray: { icon: SprayCan, dot: "bg-spray", soft: "bg-spray-soft", text: "text-spray" },
+  problem: { icon: TriangleAlert, dot: "bg-problem", soft: "bg-problem-soft", text: "text-problem" },
 };
 
-export const OUTCOME_META: Record<Outcome, { label: string; malay: string; tone: "good" | "warn" | "bad" }> = {
-  solved: { label: "Solved", malay: "Selesai", tone: "good" },
-  partly: { label: "Partly solved", malay: "Separuh", tone: "warn" },
-  not_solved: { label: "Not solved", malay: "Tak jadi", tone: "bad" },
-};
-
-export const SEVERITY_LABEL: Record<Problem["severity"], string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-};
-
-export { FERT_METHOD_LABEL } from "./labels";
+export const ENTRY_META = Object.fromEntries(
+  (Object.keys(look) as RecordKind[]).map((k) => [k, { ...look[k], label: RECORD_LABEL[k], malay: RECORD_MALAY[k] }]),
+) as Record<RecordKind, Meta>;

@@ -1,9 +1,9 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { CircleAlert, CircleCheck, CircleX } from "lucide-react";
-import { ENTRY_META, OUTCOME_META } from "@/lib/entry-meta";
+import { MessageSquareText } from "lucide-react";
+import { ENTRY_META } from "@/lib/entry-meta";
 import { cn } from "@/lib/format";
-import type { EntryType, Outcome, Problem } from "@/lib/types";
+import type { RecordKind } from "@/lib/types";
 
 export function PageHeader({
   title,
@@ -56,7 +56,7 @@ export function TextLink({ href, children }: { href: string; children: ReactNode
   );
 }
 
-export function TypeIcon({ type, size = "md" }: { type: EntryType; size?: "sm" | "md" | "lg" }) {
+export function TypeIcon({ type, size = "md" }: { type: RecordKind; size?: "sm" | "md" | "lg" }) {
   const meta = ENTRY_META[type];
   const Icon = meta.icon;
   return (
@@ -75,42 +75,13 @@ export function TypeIcon({ type, size = "md" }: { type: EntryType; size?: "sm" |
   );
 }
 
-export function TypeBadge({ type }: { type: EntryType }) {
+export function TypeBadge({ type }: { type: RecordKind }) {
   const meta = ENTRY_META[type];
   const Icon = meta.icon;
   return (
     <span className="inline-flex items-center gap-1.5 rounded-full border border-line px-2.5 py-0.5 text-xs font-medium text-ink-2">
       <Icon className={cn("size-3.5", meta.text)} />
       {meta.label}
-    </span>
-  );
-}
-
-const TONE = {
-  good: { cls: "bg-good-soft text-good-ink", icon: CircleCheck },
-  warn: { cls: "bg-warn-soft text-warn-ink", icon: CircleAlert },
-  bad: { cls: "bg-problem-soft text-problem", icon: CircleX },
-};
-
-export function OutcomeBadge({ outcome }: { outcome: Outcome }) {
-  const meta = OUTCOME_META[outcome];
-  const tone = TONE[meta.tone];
-  const Icon = tone.icon;
-  return (
-    <span className={cn("inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium", tone.cls)}>
-      <Icon className="size-3.5" />
-      {meta.label}
-    </span>
-  );
-}
-
-export function StatusBadge({ problem }: { problem: Problem }) {
-  if (problem.status === "resolved" && problem.outcome)
-    return <OutcomeBadge outcome={problem.outcome} />;
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-problem-soft px-2.5 py-0.5 text-xs font-medium text-problem">
-      <span className="size-1.5 rounded-full bg-problem" />
-      Open
     </span>
   );
 }
@@ -196,5 +167,17 @@ export function ButtonLink({
     >
       {children}
     </Link>
+  );
+}
+
+// The message dad typed in Telegram, as he wrote it.
+export function RawMessage({ text }: { text: string }) {
+  return (
+    <Card className="p-4">
+      <p className="flex items-center gap-2 text-xs uppercase tracking-wide text-muted">
+        <MessageSquareText className="size-4" /> Original Telegram message
+      </p>
+      <p className="mt-2 inline-block whitespace-pre-line rounded-2xl rounded-tl-sm bg-surface-2 px-3.5 py-2 text-[15px]">{text}</p>
+    </Card>
   );
 }

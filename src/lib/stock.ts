@@ -1,38 +1,55 @@
+import { AB_SET_KG } from "./labels";
 import { convertQty } from "./units";
-import type { Activity, Product, Purchase } from "./types";
+import type { Activity, Item, Product, Purchase } from "./types";
 
 export type Stock = {
-  bought: number;
+  bought: number; // in the product's own unit (sets for Baja AB)
   used: number;
-  left: number; // in the product's own unit; can go negative if a purchase wasn't logged
+  left: number; // can go negative if a purchase wasn't logged
   purchases: number;
+  // Baja AB only: A and B are used separately, in kg.
+  ab?: { boughtKg: number; aUsedKg: number; bUsedKg: number; aLeftKg: number; bLeftKg: number };
 };
 
-// A tank mix's A and B amounts aren't tied to a product, so they count against
-// the farm's AB fertilizer: the one fertilizer product with "AB" in its name.
-// If there isn't exactly one, nothing is deducted (better than guessing wrong).
-export function abProductId(products: Product[]): string | undefined {
-  const matches = products.filter((p) => p.category === "fertilizer" && /\bab\b/i.test(p.name));
-  return matches.length === 1 ? matches[0].id : undefined;
+// Which Baja AB product a Stock AB record took its kg from. Older records
+// without one count against the only AB product, if there is just one.
+export function abProductOf(a: Extract<Activity, { type: "stock_ab" }>, products: Product[]) {
+  if (a.stockAb.productId) return a.stockAb.productId;
+  const ab = products.filter((p) => p.category === "baja_ab");
+  return ab.length === 1 ? ab[0].id : undefined;
 }
 
-// Stock left = everything bought minus everything used in sprays, baja and tank mixes.
-export function stockOf(product: Product, purchases: Purchase[], activities: Activity[], abId?: string): Stock {
+// Every product an activity used (racun / foliar in a spray, Baja Tambahan in Stock AB).
+export function itemsOf(a: Activity): Item[] {
+  return a.type === "spray" ? a.spray.items : a.stockAb.extras;
+}
+
+// Stock left = everything bought minus everything used in records.
+export function stockOf(product: Product, purchases: Purchase[], activities: Activity[], products: Product[]): Stock {
   const mine = purchases.filter((p) => p.productId === product.id);
   const bought = mine.reduce((sum, p) => sum + (convertQty(p.quantity, p.unit, product.unit) ?? 0), 0);
 
-  let used = 0;
-  const add = (qty: number, unit: string) => {
-    used += convertQty(qty, unit, product.unit) ?? 0;
-  };
-  for (const a of activities) {
-    if (a.type === "spray" && a.spray.productId === product.id) add(a.spray.totalQty, a.spray.doseUnit);
-    else if (a.type === "fertilizer" && a.fertilizer.productId === product.id) add(a.fertilizer.quantity, a.fertilizer.unit);
-    else if (a.type === "tank_mix") {
-      for (const x of a.tankMix.additives) if (x.productId === product.id) add(x.quantity, x.unit);
-      // Only weights can come out of a kg stock; litres of mixed liquid are skipped.
-      if (product.id === abId) add(a.tankMix.aAmount + a.tankMix.bAmount, a.tankMix.abUnit);
-    }
+  if (product.category === "baja_ab") {
+    let a = 0;
+    let b = 0;
+    for (const x of activities)
+      if (x.type === "stock_ab" && abProductOf(x, products) === product.id) {
+        a += x.stockAb.aKg;
+        b += x.stockAb.bKg;
+      }
+    const boughtKg = bought * AB_SET_KG; // per side
+    const used = (a + b) / (2 * AB_SET_KG);
+    return {
+      bought,
+      used,
+      left: bought - used,
+      purchases: mine.length,
+      ab: { boughtKg, aUsedKg: a, bUsedKg: b, aLeftKg: boughtKg - a, bLeftKg: boughtKg - b },
+    };
   }
+
+  let used = 0;
+  for (const a of activities)
+    for (const item of itemsOf(a)) if (item.productId === product.id) used += convertQty(item.quantity, item.unit, product.unit) ?? 0;
   return { bought, used, left: bought - used, purchases: mine.length };
 }

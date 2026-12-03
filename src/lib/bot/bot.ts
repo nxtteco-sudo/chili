@@ -1,45 +1,41 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { Bot, InlineKeyboard, Keyboard, session, type Context, type SessionFlavor } from "grammy";
-import { addDays, atTime, dayKey, formatShort } from "@/lib/dates";
-import { describeActivity } from "@/lib/describe";
-import { abProductId, stockOf } from "@/lib/stock";
+import { Bot, InlineKeyboard, session, type Context, type SessionFlavor } from "grammy";
+import { addDays, atTime } from "@/lib/dates";
+import { formatQty } from "@/lib/format";
+import { AB_SET_KG, CATEGORIES, CATEGORY_LABEL, PERIOD_MALAY, periodOfTime } from "@/lib/labels";
+import { similarProblems } from "@/lib/problems";
+import { stockOf } from "@/lib/stock";
 import { convertQty, friendlyQty } from "@/lib/units";
 import type { Product, Purchase } from "@/lib/types";
 import { parseLogMessage } from "@/lib/ai/parse";
-import { FLOWS, makeCtx, pendingProduct, prefill, rows, type Draft, type Flow, type Option } from "./flows";
-import { deleteActivity, deleteDripReading, deletePhotoLog, photoLogToLastActivity, photoLogToProblem, savePhotoLog, uploadPhoto, deletePurchaseGroup, getTelegramUser, lastSavedActivity, loadCatalog, loadStockData, saveActivity, saveDripReading, saveProduct, savePurchases, sessionStorage } from "./store";
+import { FLOWS, fitsOpenQuestion, giveAnswer, makeCtx, nextQuestion, photoIds, prefill, rows, type Draft, type FlowCtx, type FlowId, type FlowState, type Option } from "./flows";
+import { getTelegramUser, loadCatalog, loadProblems, loadStockData, persist, removePhotos, sessionStorage, undo, uploadPhoto, type Save } from "./store";
 
-// The Telegram bot (Phase 4, button logging). Wording: Malay first, English in brackets.
+// The Telegram bot. "hi" shows two buttons: Main Supplies and Records.
+// Wording: Malay first, English in brackets.
 
-type Session = { flow?: Flow["id"]; step: number; draft: Draft; values: string[]; raw?: string; at?: number };
-
-// An unfinished flow is dropped after this long, so one odd message can't block the next ones.
-const FLOW_TTL_MS = 10 * 60 * 1000;
+type Session = { flow?: FlowId; step: number; draft: Draft; values: string[]; raw?: string; at?: number };
 type BotContext = Context & SessionFlavor<Session>;
 
-const MENU = {
-  spray: "🧪 Spray",
-  tank_mix: "🪣 Tank mix (AB)",
-  fertilizer: "🌱 Other baja",
-  problem: "⚠️ Problem",
-  batch: "🌶️ Batch",
-  search: "🔍 Cari",
-  recent: "📋 Recent",
-} as const;
+// An unfinished flow is dropped after this long, so one odd message can't block the next ones.
+const FLOW_TTL_MS = 30 * 60 * 1000;
 
-const menu = new Keyboard()
-  .text(MENU.spray).text(MENU.tank_mix).row()
-  .text(MENU.fertilizer).text(MENU.problem).row()
-  .text(MENU.batch).text(MENU.search).text(MENU.recent)
-  .persistent()
-  .resized();
+const GREETING = /^(hi+|hai+|hello|helo|hey|menu|mula|start|salam|assalamualaikum)\b[\s!.]*$/i;
+
+const homeKeyboard = new InlineKeyboard().text("📦 Main Supplies", "m:supply").text("📋 Records", "m:records");
+const recordsKeyboard = new InlineKeyboard()
+  .text("🪣 Stock AB", "f:stock_ab").row()
+  .text("💧 Titisan harian (daily drip)", "f:drip").row()
+  .text("🌱 Polybag pagi / petang", "f:polybag").row()
+  .text("🧪 Racun + Foliar", "f:spray").row()
+  .text("⚠️ Masalah (problem)", "f:problem");
+const HOME_TEXT = "🌶️ Kebun Cili — nak catat apa?\n(What do you want to log?)";
+const RECORDS_TEXT = "📋 Records — pilih satu: (pick one)";
 
 const confirmKeyboard = new InlineKeyboard()
   .text("✅ Betul, simpan", "c:ok").row()
   .text("🔁 Ulang", "c:redo").text("❌ Batal", "c:no");
-
-const ICON = { spray: "🧪", tank_mix: "🪣", fertilizer: "🌱" } as const;
 
 function keyboardFor(options: Option[] = []) {
   const kb = new InlineKeyboard();
@@ -50,85 +46,151 @@ function keyboardFor(options: Option[] = []) {
   return kb;
 }
 
-const reset = (ctx: BotContext) => {
-  ctx.session = { step: 0, draft: {}, values: [] };
-};
+const afterSaveKeyboard = (token: string) => new InlineKeyboard().text("↩️ Salah? Padam", `d:${token}`).text("🏠 Menu", "m:home");
 
-// Would the open question accept this text as its answer?
-async function fitsOpenQuestion(ctx: BotContext, text: string) {
+// Clears the flow. Photos uploaded for a problem that was never saved are removed.
+async function reset(ctx: BotContext, { keepPhotos = false } = {}) {
   const s = ctx.session;
-  const step = s.flow ? FLOWS[s.flow].steps[s.step] : undefined;
-  if (!step) return false;
-  if (!step.parse) return true;
-  return !("error" in step.parse(text, makeCtx(s.draft, await loadCatalog())));
+  if (!keepPhotos && s.flow === "problem") await removePhotos(photoIds(s.draft));
+  ctx.session = { step: 0, draft: {}, values: [] };
 }
 
-// A product the farmer typed that wasn't in the list is created when the entry is saved.
-async function saveNewProduct(draft: Draft) {
-  const product = pendingProduct(draft);
-  if (!product) return "";
-  await saveProduct(product);
-  return `\n\n🆕 Produk baru ditambah: ${product.name} (${product.unit}). Isi tempoh selamat di dashboard.\n(New product added. Fill in its waiting period on the dashboard.)`;
-}
+const isStale = (s: Session) => Date.now() - (s.at ?? 0) > FLOW_TTL_MS;
 
 // Shows the next unanswered question, or the summary once everything is filled in.
 async function ask(ctx: BotContext) {
   const s = ctx.session;
   s.at = Date.now();
-  const flow = FLOWS[s.flow!];
-  const fc = makeCtx(s.draft, await loadCatalog());
-  while (s.step < flow.steps.length) {
-    const step = flow.steps[s.step];
-    const auto = step.auto?.(fc);
-    if (!auto && step.key in s.draft) {
-      s.step++; // already answered (read from the farmer's typed message)
-      continue;
-    }
-    if (!auto) {
-      const q = step.ask(fc);
-      const options = q.options ?? [];
-      s.values = options.map((o) => o.value);
-      await ctx.reply(q.text, { reply_markup: options.length ? keyboardFor(options) : undefined });
-      return;
-    }
-    s.draft[step.key] = auto.value;
-    s.step++;
-  }
-  s.values = [];
-  if (s.raw) {
-    // A typed sentence is saved straight away; the Padam button is the safety net.
-    const activity = { ...flow.build(fc), rawMessage: s.raw };
-    const summary = flow.summary(fc).split("\n").slice(1).join("\n");
-    const added = await saveNewProduct(s.draft);
-    await saveActivity(activity);
-    reset(ctx);
-    await ctx.reply(`✅ Disimpan! (Saved.)\n\n${summary}${added}`, {
-      reply_markup: new InlineKeyboard().text("↩️ Salah? Padam", `u:${activity.id}`),
-    });
+  const catalog = await loadCatalog();
+  const q = nextQuestion(s as FlowState, catalog);
+  if (q) {
+    s.values = q.options.map((o) => o.value);
+    await ctx.reply(q.text, { reply_markup: q.options.length ? keyboardFor(q.options) : undefined });
     return;
   }
-  await ctx.reply(flow.summary(fc), { reply_markup: confirmKeyboard });
+  s.values = [];
+  const fc = makeCtx(s.draft, catalog);
+  // A typed sentence is saved straight away; the Padam button is the safety net.
+  if (s.raw) await save(ctx, fc, true);
+  else await ctx.reply(FLOWS[s.flow!].summary(fc), { reply_markup: confirmKeyboard });
 }
 
-async function start(ctx: BotContext, id: Flow["id"]) {
-  reset(ctx);
-  ctx.session.flow = id;
+async function start(ctx: BotContext, id: FlowId, draft: Draft = {}) {
+  await reset(ctx);
+  ctx.session = { flow: id, step: 0, draft, values: [] };
   await ctx.reply(`${FLOWS[id].title}\n(Taip /batal untuk berhenti. Type /batal to stop.)`);
   await ask(ctx);
 }
 
 async function answer(ctx: BotContext, raw: string) {
+  const { error } = giveAnswer(ctx.session as FlowState, raw, await loadCatalog());
+  if (error) await ctx.reply(error);
+  else await ask(ctx);
+}
+
+// Stock left of the products a save touched, e.g. "📦 Baki: Daltarin 10EC 940 ml".
+async function stockLines(productIds: string[]) {
+  if (productIds.length === 0) return "";
+  const { products, purchases, activities } = await loadStockData();
+  const out = unique(productIds).flatMap((id) => {
+    const p = products.find((x) => x.id === id);
+    if (!p) return [];
+    const s = stockOf(p, purchases, activities, products);
+    if (s.purchases === 0) return [`📦 ${p.name}: belum ada stok dicatat`];
+    if (s.ab) return [`📦 Baki ${p.name}: A ${formatQty(s.ab.aLeftKg, "kg")} · B ${formatQty(s.ab.bLeftKg, "kg")}`];
+    return [`📦 Baki ${p.name}: ${friendlyQty(s.left, p.unit)}`];
+  });
+  return out.length ? `\n\n${out.join("\n")}` : "";
+}
+const unique = <T,>(list: T[]) => [...new Set(list)];
+
+function touched(result: Save): string[] {
+  if (result.kind === "supply") return result.purchases.map((p) => p.productId);
+  if (result.kind !== "activity") return [];
+  const a = result.activity;
+  return a.type === "spray" ? a.spray.items.map((x) => x.productId) : [...(a.stockAb.productId ? [a.stockAb.productId] : []), ...a.stockAb.extras.map((x) => x.productId)];
+}
+
+async function save(ctx: BotContext, fc: FlowCtx, typed: boolean) {
   const s = ctx.session;
   const flow = FLOWS[s.flow!];
-  const step = flow.steps[s.step];
-  if (!step) return; // waiting on the confirm buttons
-  const result = step.parse ? step.parse(raw, makeCtx(s.draft, await loadCatalog())) : { value: raw };
-  if ("error" in result) {
-    await ctx.reply(result.error);
-    return;
+  const result = flow.build(fc);
+  if (result.kind === "activity") result.activity.rawMessage = s.raw;
+  if (result.kind === "problem") result.problem.rawMessage = s.raw;
+  const token = await persist(result);
+  const summary = typed ? `\n\n${flow.summary(fc).split("\n").slice(1).join("\n")}` : "";
+  await reset(ctx, { keepPhotos: true });
+
+  let extra = "";
+  if ((result.kind === "supply" || result.kind === "activity") && result.products.length)
+    extra += `\n\n🆕 Produk baru: ${result.products.map((p) => p.name).join(", ")}. Semak di dashboard.`;
+  if (result.kind === "problem") {
+    const seen = similarProblems(result.problem.title, await loadProblems(), result.problem.id);
+    if (seen.length)
+      extra += `\n\n🔎 Pernah jadi sebelum ni: (Seen before)\n${seen.map((p) => `• ${p.title}\n   💡 ${p.solution || "(tiada penyelesaian dicatat)"}`).join("\n")}`;
   }
-  s.draft[step.key] = result.value;
-  s.step++;
+  extra += await stockLines(touched(result));
+  await ctx.reply(`✅ Disimpan! (Saved.)${summary}${extra}`, { reply_markup: afterSaveKeyboard(token) });
+}
+
+// ── Typed messages the AI could read ──────────────────────────────────────
+
+async function saveTyped(ctx: BotContext, text: string) {
+  const catalog = await loadCatalog();
+  const fc = makeCtx({}, catalog);
+  await ctx.replyWithChatAction("typing");
+  const entry = await parseLogMessage(text, catalog, fc.today);
+  if (!entry) return ctx.reply("Tak faham lagi 😅 Taip \"hi\" untuk butang.\n(Couldn't read that. Send \"hi\" for the buttons.)");
+
+  if (entry.type === "drip" || entry.type === "polybag") {
+    const time = entry.time ?? fc.nowTime;
+    const period = entry.type === "polybag" ? (entry.period ?? periodOfTime(time)) : undefined;
+    const reading = {
+      id: randomUUID(),
+      kind: entry.type,
+      occurredAt: entry.time ? atTime(fc.today, entry.time) : new Date().toISOString(),
+      litres: entry.type === "drip" ? entry.litres : undefined,
+      ec: entry.ec,
+      ph: entry.ph,
+      period,
+      rawMessage: text,
+    };
+    const token = await persist({ kind: "reading", reading });
+    const values = [reading.litres !== undefined && `💧 ${formatQty(reading.litres, "L")}`, reading.ec !== undefined && `⚡ EC ${reading.ec}`, reading.ph !== undefined && `🧪 pH ${reading.ph}`]
+      .filter(Boolean)
+      .join("   ");
+    const what = entry.type === "drip" ? "💧 Titisan harian (daily drip)" : `🌱 Polybag ${PERIOD_MALAY[period!].toLowerCase()}`;
+    return ctx.reply(`✅ Disimpan: ${what}\n\n${time}  ${values}`, { reply_markup: afterSaveKeyboard(token) });
+  }
+
+  if (entry.type === "supply") {
+    const made: Product[] = [];
+    const purchases: Purchase[] = [];
+    const lines: string[] = [];
+    const groupId = randomUUID();
+    const when = entry.daysAgo ? atTime(addDays(fc.today, -entry.daysAgo), "08:00") : new Date().toISOString();
+    for (const item of entry.products) {
+      const name = item.name.trim();
+      let product = [...catalog.products, ...made].find((p) => p.name.toLowerCase() === name.toLowerCase());
+      if (!product) {
+        product = { id: randomUUID(), name, category: item.category, unit: item.category === "baja_ab" ? "set" : item.unit === "set" ? "kg" : item.unit };
+        made.push(product);
+      }
+      const qty = item.quantity && item.quantityUnit ? convertQty(item.quantity, item.quantityUnit, product.unit) : undefined;
+      if (qty) purchases.push({ id: randomUUID(), productId: product.id, quantity: qty, unit: product.unit, occurredAt: when, groupId, rawMessage: text });
+      const ab = product.category === "baja_ab" && qty ? ` (A ${formatQty(qty * AB_SET_KG, "kg")} + B ${formatQty(qty * AB_SET_KG, "kg")})` : "";
+      lines.push(`• ${CATEGORY_LABEL[product.category]}: ${product.name}${qty ? ` +${friendlyQty(qty, product.unit)}${ab}` : ""}${made.includes(product) ? " 🆕" : ""}`);
+    }
+    const token = await persist({ kind: "supply", products: made, purchases });
+    const note = purchases.length < entry.products.length ? "\n\n(Ada produk tanpa jumlah: tak masuk stok. Some had no amount.)" : "";
+    return ctx.reply(`✅ Main Supplies dicatat: (Logged)\n${lines.join("\n")}${note}${made.length ? "\n\n🆕 = produk baru. Semak jenis & tempoh selamat di dashboard." : ""}`, {
+      reply_markup: purchases.length ? afterSaveKeyboard(token) : undefined,
+    });
+  }
+
+  const flow = FLOWS[entry.type];
+  ctx.session = { flow: flow.id, step: 0, draft: prefill(flow, entry.fields, catalog, entry.type === "spray" ? entry.items : []), values: [], raw: text };
+  await ctx.reply(`🤖 Saya faham ini ${flow.title}.`);
   await ask(ctx);
 }
 
@@ -147,88 +209,60 @@ export function createBot(token: string) {
 
   bot.use(session({ initial: (): Session => ({ step: 0, draft: {}, values: [] }), storage: sessionStorage as never, getSessionKey: (ctx) => ctx.from?.id.toString() }));
 
-  bot.command("start", async (ctx) => {
-    reset(ctx);
-    await ctx.reply(
-      "🌶️ Selamat datang ke Kebun Cili!\nTaip je apa yang dibuat, saya catatkan.\nContoh: sembur Movento 20ml satu tong, 4 tong, thrips\n\n(Just type what you did and it is logged. /menu shows buttons.)",
-      { reply_markup: { remove_keyboard: true } },
-    );
-  });
-  bot.command("menu", (ctx) => ctx.reply("Pilih: (Pick one)", { reply_markup: menu }));
+  const home = async (ctx: BotContext) => {
+    await reset(ctx);
+    await ctx.reply(HOME_TEXT, { reply_markup: homeKeyboard });
+  };
+  bot.command(["start", "menu"], home);
+  bot.hears(GREETING, home);
   bot.command("id", (ctx) => ctx.reply(`Telegram ID: ${ctx.from?.id}`));
   bot.command(["batal", "cancel"], async (ctx) => {
-    reset(ctx);
-    await ctx.reply("Dibatalkan. (Cancelled.)");
+    await reset(ctx);
+    await ctx.reply("Dibatalkan. (Cancelled.) Taip \"hi\" untuk mula semula.");
   });
-
-  for (const id of Object.keys(FLOWS) as Flow["id"][]) bot.hears(MENU[id], (ctx) => start(ctx, id));
-  for (const key of ["problem", "batch", "search"] as const)
-    bot.hears(MENU[key], (ctx) => ctx.reply("Belum siap lagi — akan datang. (Not ready yet — coming soon.)"));
-
-  const recent = async (ctx: BotContext) => {
-    const { activities, products } = await loadCatalog();
-    if (activities.length === 0) return ctx.reply("Belum ada catatan. (Nothing logged yet.)");
-    const list = activities.slice(0, 10).map((a) => {
-      const d = describeActivity(a, products);
-      return `${ICON[a.type]} ${formatShort(dayKey(a.occurredAt))} — ${d.title}\n     ${d.detail}`;
-    });
-    return ctx.reply(list.join("\n\n"));
-  };
-  bot.command("recent", recent);
-  bot.hears(MENU.recent, recent);
+  bot.command("dashboard", (ctx) => ctx.reply(process.env.APP_URL ?? "Dashboard belum online lagi. (The dashboard isn't deployed yet.)"));
 
   bot.command("stok", async (ctx) => {
     const { products, purchases, activities } = await loadStockData();
-    const abId = abProductId(products);
-    const rows = products
-      .map((p) => ({ p, s: stockOf(p, purchases, activities, abId) }))
-      .filter((r) => r.s.purchases > 0)
-      .sort((a, b) => a.p.name.localeCompare(b.p.name));
-    if (rows.length === 0) return ctx.reply("Belum ada stok dicatat. Hantar contoh: beli BAYER INFINITO 1L (No stock logged yet.)");
-    await ctx.reply(
-      rows
-        .map(({ p, s }) => `📦 ${p.name}\n    baki ${friendlyQty(Math.max(s.left, 0), p.unit)}  (beli ${friendlyQty(s.bought, p.unit)}, guna ${friendlyQty(s.used, p.unit)})`)
-        .join("\n\n"),
-    );
+    const sections = CATEGORIES.map((c) => {
+      const lines = products
+        .filter((p) => p.category === c)
+        .map((p) => ({ p, s: stockOf(p, purchases, activities, products) }))
+        .filter((r) => r.s.purchases > 0)
+        .map(({ p, s }) =>
+          s.ab
+            ? `• ${p.name}: A ${formatQty(s.ab.aLeftKg, "kg")} · B ${formatQty(s.ab.bLeftKg, "kg")}`
+            : `• ${p.name}: baki ${friendlyQty(s.left, p.unit)} (beli ${friendlyQty(s.bought, p.unit)})`,
+        );
+      return lines.length ? `${CATEGORY_LABEL[c]}\n${lines.join("\n")}` : "";
+    }).filter(Boolean);
+    await ctx.reply(sections.length ? `📦 STOK (baki)\n\n${sections.join("\n\n")}` : "Belum ada stok dicatat. Taip \"hi\" → 📦 Main Supplies. (No stock yet.)");
   });
 
-  bot.callbackQuery(/^pd:(.+)$/, async (ctx) => {
+  // ── Buttons ──
+  bot.callbackQuery("m:home", async (ctx) => {
     await ctx.answerCallbackQuery();
-    await deletePurchaseGroup(ctx.match[1]);
-    return ctx.editMessageText("🗑️ Stok dipadam. (Stock entries deleted. Products were kept.)");
+    await home(ctx);
   });
-
-  bot.command("dashboard", (ctx) =>
-    ctx.reply(process.env.APP_URL ?? "Dashboard belum online lagi. (The dashboard isn't deployed yet.)"),
-  );
-
-  bot.command("undo", async (ctx) => {
-    const last = await lastSavedActivity();
-    if (!last) return ctx.reply("Tiada apa untuk dipadam. (Nothing to delete.)");
-    const d = describeActivity(last, (await loadCatalog()).products);
-    await ctx.reply(`Padam catatan terakhir? (Delete the last entry?)\n\n${ICON[last.type]} ${formatShort(dayKey(last.occurredAt))} — ${d.title}\n${d.detail}`, {
-      reply_markup: new InlineKeyboard().text("🗑️ Ya, padam", `u:${last.id}`).text("Tak jadi", "u:no"),
-    });
-  });
-
-  bot.callbackQuery(/^dr:(.+)$/, async (ctx) => {
+  bot.callbackQuery("m:supply", async (ctx) => {
     await ctx.answerCallbackQuery();
-    await deleteDripReading(ctx.match[1]);
-    return ctx.editMessageText("🗑️ Dipadam. (Deleted.)");
+    await ctx.editMessageReplyMarkup();
+    await start(ctx, "supply");
   });
-
-  bot.callbackQuery(/^u:(.+)$/, async (ctx) => {
+  bot.callbackQuery("m:records", async (ctx) => {
     await ctx.answerCallbackQuery();
-    const id = ctx.match[1];
-    if (id === "no") return ctx.editMessageText("Tak jadi padam. (Not deleted.)");
-    await deleteActivity(id);
-    return ctx.editMessageText("🗑️ Dipadam. (Deleted.)");
+    await ctx.editMessageText(RECORDS_TEXT, { reply_markup: recordsKeyboard });
+  });
+  bot.callbackQuery(/^f:(stock_ab|drip|polybag|spray|problem)$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageReplyMarkup();
+    await start(ctx, ctx.match[1] as FlowId);
   });
 
   bot.callbackQuery(/^w:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const value = ctx.session.values[Number(ctx.match[1])];
-    if (!ctx.session.flow || value === undefined) return ctx.reply("Butang ni dah tamat. Mula semula dari menu. (That button has expired — start again from the menu.)");
+    if (!ctx.session.flow || value === undefined) return ctx.reply("Butang ni dah tamat. Taip \"hi\" untuk mula semula. (That button has expired.)");
     await ctx.editMessageReplyMarkup(); // lock in the answer by removing the buttons
     await answer(ctx, value);
   });
@@ -236,80 +270,38 @@ export function createBot(token: string) {
   bot.callbackQuery(/^c:(ok|redo|no)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const s = ctx.session;
-    if (!s.flow) return ctx.reply("Sesi dah tamat. Mula semula dari menu. (Session ended — start again from the menu.)");
-    const flow = FLOWS[s.flow];
+    if (!s.flow || s.step < FLOWS[s.flow].steps.length) return ctx.reply("Sesi dah tamat. Taip \"hi\" untuk mula semula. (Session ended.)");
     await ctx.editMessageReplyMarkup();
     if (ctx.match[1] === "no") {
-      reset(ctx);
+      await reset(ctx);
       return ctx.reply("Dibatalkan. (Cancelled.)");
     }
-    if (ctx.match[1] === "redo") return start(ctx, flow.id);
-    const activity = flow.build(makeCtx(s.draft, await loadCatalog()));
-    const added = await saveNewProduct(s.draft);
-    await saveActivity({ ...activity, rawMessage: s.raw });
-    reset(ctx);
-    await ctx.reply(`✅ Disimpan! (Saved.)${added}`);
+    if (ctx.match[1] === "redo") return start(ctx, s.flow);
+    await save(ctx, makeCtx(s.draft, await loadCatalog()), false);
   });
 
+  bot.callbackQuery(/^d:([parm]:.+)$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await undo(ctx.match[1]);
+    return ctx.editMessageText("🗑️ Dipadam. (Deleted.) Taip \"hi\" untuk catat semula.");
+  });
+
+  // ── Typed text ──
   bot.on("message:text", async (ctx) => {
-    if (ctx.session.flow) {
-      const stale = Date.now() - (ctx.session.at ?? 0) > FLOW_TTL_MS;
-      // Buttons-flow answers go to the open question. For a typed-sentence flow, anything
-      // that doesn't fit (or an old unfinished flow) is a brand-new message instead.
-      if (!stale && (!ctx.session.raw || (await fitsOpenQuestion(ctx, ctx.message.text)))) return answer(ctx, ctx.message.text);
-      reset(ctx);
-    }
-    // No flow running: try to read a typed sentence as a log entry.
-    const catalog = await loadCatalog();
+    const s = ctx.session;
     const text = ctx.message.text;
-    await ctx.replyWithChatAction("typing");
-    const entry = await parseLogMessage(text, catalog, makeCtx({}, catalog).today);
-    if (!entry) return ctx.reply("Tak faham lagi 😅 Cuba taip macam: sembur Movento 20ml satu tong, 4 tong, thrips\n(Couldn't read that. Or use /menu for buttons.)");
-    if (entry.type === "drip_reading") {
-      const today = makeCtx({}, catalog).today;
-      const day = addDays(today, -entry.daysAgo);
-      const occurredAt = entry.time ? atTime(day, entry.time) : entry.daysAgo ? atTime(day, "08:00") : new Date().toISOString();
-      const reading = { id: randomUUID(), occurredAt, ec: entry.ec, ph: entry.ph, rawMessage: text };
-      await saveDripReading(reading);
-      const values = [entry.ec !== undefined && `⚡ EC ${entry.ec}`, entry.ph !== undefined && `🧪 pH ${entry.ph}`].filter(Boolean).join("   ");
-      return ctx.reply(`✅ Disimpan: bacaan titisan (drip). (Saved: drip reading)\n\n${formatShort(day)} ${entry.time ?? ""}\n${values}`.replace("  \n", "\n"), {
-        reply_markup: new InlineKeyboard().text("↩️ Salah? Padam", `dr:${reading.id}`),
-      });
+    if (s.flow) {
+      // Answers go to the open question. For a typed-sentence flow, anything that
+      // doesn't fit (or an old unfinished flow) is a brand-new message instead.
+      if (!isStale(s) && (!s.raw || fitsOpenQuestion(s as FlowState, text, await loadCatalog()))) return answer(ctx, text);
+      await reset(ctx);
     }
-    if (entry.type === "products") {
-      const made: Product[] = [];
-      const purchases: Purchase[] = [];
-      const lines: string[] = [];
-      const groupId = randomUUID();
-      const today = makeCtx({}, catalog).today;
-      const when = entry.daysAgo ? atTime(addDays(today, -entry.daysAgo), "08:00") : new Date().toISOString();
-      for (const item of entry.products) {
-        const name = item.name.trim();
-        let product = [...catalog.products, ...made].find((p) => p.name.toLowerCase() === name.toLowerCase());
-        const isNew = !product;
-        if (!product) {
-          product = { id: randomUUID(), name, category: item.category, subtype: "Other", unit: item.unit };
-          made.push(product);
-          await saveProduct(product);
-        }
-        const qty = item.quantity && item.quantityUnit ? convertQty(item.quantity, item.quantityUnit, product.unit) : undefined;
-        if (qty) purchases.push({ id: randomUUID(), productId: product.id, quantity: qty, unit: product.unit, occurredAt: when, groupId, rawMessage: text });
-        lines.push(`• ${product.name}${qty ? ` +${friendlyQty(qty, product.unit)}` : ""}${isNew ? " 🆕" : ""}`);
-      }
-      await savePurchases(purchases);
-      return ctx.reply(
-        `✅ Dicatat: (Logged)\n${lines.join("\n")}\n\n🆕 = produk baru. Isi tempoh selamat di dashboard. Baki stok: /stok`,
-        purchases.length ? { reply_markup: new InlineKeyboard().text("↩️ Salah? Padam stok", `pd:${groupId}`) } : undefined,
-      );
-    }
-    const flow = FLOWS[entry.type];
-    ctx.session = { flow: flow.id, step: 0, draft: prefill(flow, entry.fields, catalog), values: [], raw: text };
-    await ctx.reply(`🤖 Saya faham ini ${flow.title}.`);
-    await ask(ctx);
+    await saveTyped(ctx, text);
   });
 
-  // A photo is saved straight away as a plain photo log; the buttons turn it into a problem,
-  // add it to the last entry, or delete it. Albums just become several photo logs.
+  // ── Photos: always a Problem ──
+  // A photo starts the Problem flow (or is added to the one running).
+  // The rest of an album is added quietly.
   bot.on("message:photo", async (ctx) => {
     const best = ctx.message.photo[ctx.message.photo.length - 1];
     if ((best.file_size ?? 0) > 5 * 1024 * 1024) return ctx.reply("Gambar terlalu besar (max 5 MB). (Photo is too large.)");
@@ -318,28 +310,28 @@ export function createBot(token: string) {
     const res = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
     if (!res.ok) throw new Error(`Downloading photo from Telegram: ${res.status}`);
     const photoId = await uploadPhoto(new Uint8Array(await res.arrayBuffer()));
-    const log = { id: randomUUID(), occurredAt: new Date().toISOString(), photoId, caption: ctx.message.caption?.trim() || undefined };
-    await savePhotoLog(log);
-    await ctx.reply(`📷 Gambar disimpan.${log.caption ? `\n“${log.caption}”` : ""}\n(Photo saved to the dashboard.)\n\nKalau ini masalah, atau untuk catatan tadi, tekan butang:`, {
-      reply_markup: new InlineKeyboard()
-        .text("⚠️ Masalah", `pl:p:${log.id}`).text("📎 Catatan terakhir", `pl:a:${log.id}`).row()
-        .text("↩️ Padam", `pl:d:${log.id}`),
-    });
-  });
 
-  bot.callbackQuery(/^pl:([pad]):(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const [, action, id] = ctx.match;
-    if (action === "d") {
-      await deletePhotoLog(id);
-      return ctx.editMessageText("🗑️ Gambar dipadam. (Photo deleted.)");
+    const s = ctx.session;
+    const caption = ctx.message.caption?.trim().slice(0, 300) || undefined;
+    if (s.flow !== "problem" || isStale(s)) {
+      const dropped = s.flow && !isStale(s);
+      await reset(ctx);
+      ctx.session = { flow: "problem", step: 0, draft: caption ? { title: caption } : {}, values: [] };
+      await ctx.reply(`⚠️ Masalah (Problem)${dropped ? "\n(Catatan tadi dibatalkan. The unfinished entry was cancelled.)" : ""}`);
     }
-    if (action === "p") {
-      const problem = await photoLogToProblem(id, dayKey(new Date()));
-      return ctx.editMessageText(problem ? "⚠️ Dicatat sebagai masalah. Isi butiran di dashboard (Plant health). (Logged as a problem; fill in the details on the dashboard.)" : "Gambar ini dah diuruskan. (Already handled.)");
+    const draft = ctx.session.draft;
+    draft.photoIds = [...photoIds(draft), photoId];
+    if (caption && !draft.title) draft.title = caption;
+    const group = ctx.message.media_group_id;
+    const quiet = group && draft.group === group;
+    draft.group = group;
+    if (quiet) {
+      ctx.session.at = Date.now();
+      return;
     }
-    const last = await photoLogToLastActivity(id);
-    return ctx.editMessageText(last ? "📎 Gambar dilekatkan pada catatan terakhir. (Added to the last entry.)" : "Tiada catatan untuk dilekatkan, atau gambar dah diuruskan. (No entry to attach to.)");
+    const step = FLOWS.problem.steps[ctx.session.step];
+    if (step?.photo) return ask(ctx);
+    await ctx.reply(`📷 Gambar ditambah (${photoIds(draft).length}). (Photo added.)`);
   });
 
   bot.catch(async ({ error, ctx }) => {

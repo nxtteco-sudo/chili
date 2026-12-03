@@ -1,35 +1,49 @@
-import { FERT_METHOD_LABEL } from "./labels";
+import { addDays } from "./dates";
+import { PERIOD_LABEL } from "./labels";
 import { formatQty } from "./format";
-import type { Activity, Product } from "./types";
+import { friendlyQty } from "./units";
+import type { Activity, Item, Product, Purchase, Reading } from "./types";
 
-// One-line title + detail for lists, shared by every page that shows activities.
+// One-line title + detail for lists, shared by the dashboard and the bot.
+
+const nameOf = (products: Product[], id: string) => products.find((p) => p.id === id)?.name ?? "Unknown product";
+
+export const itemText = (x: Item, products: Product[]) => `${nameOf(products, x.productId)} ${friendlyQty(x.quantity, x.unit)}`;
+
 export function describeActivity(a: Activity, products: Product[]) {
-  const productName = (id: string) => products.find((p) => p.id === id)?.name ?? "Unknown product";
-
   if (a.type === "spray") {
     const s = a.spray;
     return {
-      title: productName(s.productId),
-      detail: `${formatQty(s.dosePerTank, s.doseUnit)}/tong × ${s.tanks} tong · ${s.target}`,
+      title: s.items.map((x) => nameOf(products, x.productId)).join(" + ") || "Racun + Foliar",
+      detail: [s.items.map((x) => friendlyQty(x.quantity, x.unit)).join(" + "), s.waterL && `${formatQty(s.waterL, "L")} water`, s.target]
+        .filter(Boolean)
+        .join(" · "),
     };
   }
-  if (a.type === "fertilizer") {
-    const f = a.fertilizer;
-    return {
-      title: productName(f.productId),
-      detail: `${formatQty(f.quantity, f.unit)} · ${FERT_METHOD_LABEL[f.method]}`,
-    };
-  }
-  const t = a.tankMix;
-  const readings = [t.ec !== undefined && `EC ${t.ec}`, t.ph !== undefined && `pH ${t.ph}`].filter(Boolean);
+  const t = a.stockAb;
   return {
-    title: `AB tank: A ${formatQty(t.aAmount, t.abUnit)} + B ${formatQty(t.bAmount, t.abUnit)}`,
-    detail: [
-      formatQty(t.waterL, "L water"),
-      ...readings,
-      t.additives.length > 0 && `+ ${t.additives.map((x) => productName(x.productId)).join(", ")}`,
-    ]
+    title: `Stock AB: A ${formatQty(t.aKg, "kg")} + B ${formatQty(t.bKg, "kg")}`,
+    detail: [`${formatQty(t.waterL, "L")} each tank`, t.extras.length > 0 && `A + ${t.extras.map((x) => itemText(x, products)).join(", ")}`]
       .filter(Boolean)
       .join(" · "),
   };
+}
+
+export function describeReading(r: Reading) {
+  const values = [r.litres !== undefined && formatQty(r.litres, "L"), r.ec !== undefined && `EC ${r.ec}`, r.ph !== undefined && `pH ${r.ph}`]
+    .filter(Boolean)
+    .join(" · ");
+  return r.kind === "drip"
+    ? { title: `Daily drip · ${values}`, detail: "Water going to the plants" }
+    : { title: `Polybag ${r.period ? PERIOD_LABEL[r.period].toLowerCase() : ""} · ${values}`.replace("  ", " "), detail: "Measured at the polybag" };
+}
+
+export function describePurchase(p: Purchase, products: Product[]) {
+  return `${nameOf(products, p.productId)} +${friendlyQty(p.quantity, p.unit)}`;
+}
+
+// Harvest has to wait for the longest racun waiting period in the mix.
+export function safeHarvestOn(day: string, items: Item[], products: Product[]) {
+  const wait = Math.max(0, ...items.map((x) => products.find((p) => p.id === x.productId)?.phiDays ?? 0));
+  return addDays(day, wait);
 }

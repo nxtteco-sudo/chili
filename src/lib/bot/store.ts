@@ -1,9 +1,9 @@
 import "server-only";
-import type { StorageAdapter } from "grammy";
-import { fromActivity, fromDripReading, fromPhotoLog, fromProblem, fromProduct, fromPurchase, toActivity, toBatch, toPhotoLog, toProduct, toPurchase } from "@/lib/db";
-import { createAdminClient } from "@/lib/supabase/server";
 import { randomUUID } from "node:crypto";
-import type { Activity, Batch, DripReading, Photo, PhotoLog, Problem, Product, Purchase } from "@/lib/types";
+import type { StorageAdapter } from "grammy";
+import { fromActivity, fromProblem, fromProduct, fromPurchase, fromReading, toActivity, toProblem, toProduct, toPurchase, toReading } from "@/lib/db";
+import { createAdminClient } from "@/lib/supabase/server";
+import type { Activity, Problem, Product, Purchase, Reading } from "@/lib/types";
 
 // Everything the bot reads and writes. The bot has no login session, so it
 // uses the service role key (bypasses Row Level Security) and decides who may
@@ -11,17 +11,17 @@ import type { Activity, Batch, DripReading, Photo, PhotoLog, Problem, Product, P
 
 export type TelegramUser = { telegramId: number; name: string; role: "farmer" | "admin" };
 
+const fail = (what: string, error: { message: string } | null) => {
+  if (error) throw new Error(`${what}: ${error.message}`);
+};
+
 export async function getTelegramUser(telegramId: number): Promise<TelegramUser | undefined> {
-  const { data, error } = await createAdminClient()
-    .from("telegram_users")
-    .select("*")
-    .eq("telegram_id", telegramId)
-    .maybeSingle();
-  if (error) throw new Error(`Looking up Telegram user: ${error.message}`);
+  const { data, error } = await createAdminClient().from("telegram_users").select("*").eq("telegram_id", telegramId).maybeSingle();
+  fail("Looking up Telegram user", error);
   return data ? { telegramId, name: data.name, role: data.role } : undefined;
 }
 
-// grammY keeps each person's place in a guided flow here between webhook calls.
+// grammY keeps each person's place in a flow here between webhook calls.
 export const sessionStorage: StorageAdapter<unknown> = {
   async read(key) {
     const { data } = await createAdminClient().from("bot_sessions").select("state").eq("telegram_id", key).maybeSingle();
@@ -31,144 +31,29 @@ export const sessionStorage: StorageAdapter<unknown> = {
     const { error } = await createAdminClient()
       .from("bot_sessions")
       .upsert({ telegram_id: key, state: value, updated_at: new Date().toISOString() });
-    if (error) throw new Error(`Saving bot session: ${error.message}`);
+    fail("Saving bot session", error);
   },
   async delete(key) {
     await createAdminClient().from("bot_sessions").delete().eq("telegram_id", key);
   },
 };
 
-export type Catalog = { products: Product[]; batches: Batch[]; activities: Activity[] };
+// Products plus recent records, for the buttons ("same as last time").
+export type Catalog = { products: Product[]; activities: Activity[]; readings: Reading[] };
 
-// The farm is small, so one load per message is fine. Activities (newest first)
-// are only used for quick-pick suggestions and /recent.
 export async function loadCatalog(): Promise<Catalog> {
   const sb = createAdminClient();
-  const [products, batches, activities] = await Promise.all([
+  const [products, activities, readings] = await Promise.all([
     sb.from("products").select("*").order("name"),
-    sb.from("batches").select("*"),
     sb.from("activities").select("*").order("occurred_at", { ascending: false }).limit(200),
+    sb.from("drip_readings").select("*").order("occurred_at", { ascending: false }).limit(50),
   ]);
-  for (const r of [products, batches, activities]) if (r.error) throw new Error(`Loading farm data: ${r.error.message}`);
+  for (const r of [products, activities, readings]) fail("Loading farm data", r.error);
   return {
     products: products.data!.map(toProduct),
-    batches: batches.data!.map(toBatch),
     activities: activities.data!.map(toActivity),
+    readings: readings.data!.map(toReading),
   };
-}
-
-export async function saveProduct(p: Product) {
-  const { error } = await createAdminClient().from("products").upsert(fromProduct(p));
-  if (error) throw new Error(`Saving product: ${error.message}`);
-}
-
-export async function saveActivity(a: Activity) {
-  const { error } = await createAdminClient().from("activities").upsert(fromActivity(a));
-  if (error) throw new Error(`Saving entry: ${error.message}`);
-}
-
-// The most recently *saved* entry, which is what /undo removes.
-export async function lastSavedActivity(): Promise<Activity | undefined> {
-  const { data, error } = await createAdminClient()
-    .from("activities")
-    .select("*")
-    .order("created_at", { ascending: false })
-    .limit(1);
-  if (error) throw new Error(`Loading last entry: ${error.message}`);
-  return data[0] ? toActivity(data[0]) : undefined;
-}
-
-export async function deleteActivity(id: string) {
-  const { error } = await createAdminClient().from("activities").delete().eq("id", id);
-  if (error) throw new Error(`Deleting entry: ${error.message}`);
-}
-
-export async function savePurchases(purchases: Purchase[]) {
-  if (purchases.length === 0) return;
-  const { error } = await createAdminClient().from("purchases").insert(purchases.map(fromPurchase));
-  if (error) throw new Error(`Saving purchases (has migration 0004 been run?): ${error.message}`);
-}
-
-export async function saveDripReading(reading: DripReading) {
-  const { error } = await createAdminClient().from("drip_readings").insert(fromDripReading(reading));
-  if (error) throw new Error(`Saving drip reading (has migration 0005 been run?): ${error.message}`);
-}
-
-export async function deleteDripReading(id: string) {
-  const { error } = await createAdminClient().from("drip_readings").delete().eq("id", id);
-  if (error) throw new Error(`Deleting drip reading: ${error.message}`);
-}
-
-// ── Photos sent to the bot ────────────────────────────────────────────────
-
-export async function uploadPhoto(bytes: Uint8Array): Promise<string> {
-  const id = randomUUID();
-  const { error } = await createAdminClient().storage.from("photos").upload(`${id}.jpg`, bytes, { contentType: "image/jpeg", upsert: false });
-  if (error) throw new Error(`Uploading photo: ${error.message}`);
-  return id;
-}
-
-async function removePhotoFile(photoId: string) {
-  await createAdminClient().storage.from("photos").remove([`${photoId}.jpg`]);
-}
-
-export async function savePhotoLog(log: PhotoLog) {
-  const { error } = await createAdminClient().from("photo_logs").insert(fromPhotoLog(log));
-  if (error) throw new Error(`Saving photo (has migration 0006 been run?): ${error.message}`);
-}
-
-async function takePhotoLog(id: string): Promise<PhotoLog | undefined> {
-  const sb = createAdminClient();
-  const { data } = await sb.from("photo_logs").select("*").eq("id", id).maybeSingle();
-  if (!data) return undefined;
-  await sb.from("photo_logs").delete().eq("id", id);
-  return toPhotoLog(data);
-}
-
-const photoOf = (log: PhotoLog): Photo => ({ id: log.photoId, caption: log.caption ?? "", url: `/photos/${log.photoId}` });
-
-export async function deletePhotoLog(id: string) {
-  const log = await takePhotoLog(id);
-  if (log) await removePhotoFile(log.photoId);
-}
-
-// "⚠️ Masalah": the photo becomes an open problem (details can be filled in on the dashboard).
-export async function photoLogToProblem(id: string, today: string): Promise<Problem | undefined> {
-  const log = await takePhotoLog(id);
-  if (!log) return undefined;
-  const problem: Problem = {
-    id: randomUUID(),
-    title: log.caption?.slice(0, 120) || "Masalah dari gambar (problem from a photo)",
-    symptoms: log.caption ?? "",
-    affectedPart: "whole plant",
-    severity: "medium",
-    suspectedCause: "",
-    causeKind: "unknown",
-    tags: [],
-    status: "open",
-    foundOn: today,
-    photos: [photoOf(log)],
-    updates: [],
-  };
-  const { error } = await createAdminClient().from("problems").insert(fromProblem(problem));
-  if (error) throw new Error(`Saving problem: ${error.message}`);
-  return problem;
-}
-
-// "📎 Letak pada catatan terakhir": the photo is added to the latest entry.
-export async function photoLogToLastActivity(id: string): Promise<Activity | undefined> {
-  const last = await lastSavedActivity();
-  if (!last) return undefined;
-  const log = await takePhotoLog(id);
-  if (!log) return undefined;
-  const { error } = await createAdminClient().from("activities").update({ photos: [...last.photos, photoOf(log)] }).eq("id", last.id);
-  if (error) throw new Error(`Attaching photo: ${error.message}`);
-  return last;
-}
-
-export async function deletePurchaseGroup(groupId: string) {
-  const { error } = await createAdminClient().from("purchases").delete().eq("group_id", groupId);
-  if (error) throw new Error(`Deleting purchases: ${error.message}`);
 }
 
 // Stock needs every purchase and every use, not just the recent ones.
@@ -176,9 +61,71 @@ export async function loadStockData(): Promise<{ products: Product[]; purchases:
   const sb = createAdminClient();
   const [products, purchases, activities] = await Promise.all([
     sb.from("products").select("*").order("name"),
-    sb.from("purchases").select("*"),
-    sb.from("activities").select("*").range(0, 4999),
+    sb.from("purchases").select("*").range(0, 9999),
+    sb.from("activities").select("*").range(0, 9999),
   ]);
-  for (const r of [products, purchases, activities]) if (r.error) throw new Error(`Loading stock: ${r.error.message}`);
+  for (const r of [products, purchases, activities]) fail("Loading stock", r.error);
   return { products: products.data!.map(toProduct), purchases: purchases.data!.map(toPurchase), activities: activities.data!.map(toActivity) };
+}
+
+export async function loadProblems(): Promise<Problem[]> {
+  const { data, error } = await createAdminClient().from("problems").select("*").order("found_on", { ascending: false }).limit(1000);
+  fail("Loading problems", error);
+  return data!.map(toProblem);
+}
+
+// ── Saving what a flow collected ──────────────────────────────────────────
+
+// Everything one flow saves. Returns a token for the "Padam" (undo) button.
+export type Save =
+  | { kind: "supply"; products: Product[]; purchases: Purchase[] }
+  | { kind: "activity"; products: Product[]; activity: Activity }
+  | { kind: "reading"; reading: Reading }
+  | { kind: "problem"; problem: Problem };
+
+export async function persist(save: Save): Promise<string> {
+  const sb = createAdminClient();
+  if (save.kind === "supply" || save.kind === "activity")
+    for (const p of save.products) fail("Saving product", (await sb.from("products").upsert(fromProduct(p))).error);
+  if (save.kind === "supply") {
+    fail("Saving purchase", (await sb.from("purchases").insert(save.purchases.map(fromPurchase))).error);
+    return `p:${save.purchases[0]?.groupId}`;
+  }
+  if (save.kind === "activity") {
+    fail("Saving record", (await sb.from("activities").insert(fromActivity(save.activity))).error);
+    return `a:${save.activity.id}`;
+  }
+  if (save.kind === "reading") {
+    fail("Saving reading", (await sb.from("drip_readings").insert(fromReading(save.reading))).error);
+    return `r:${save.reading.id}`;
+  }
+  fail("Saving problem", (await sb.from("problems").insert(fromProblem(save.problem))).error);
+  return `m:${save.problem.id}`;
+}
+
+// Undo by token. Products created along the way are kept (they may be used again).
+export async function undo(token: string) {
+  const sb = createAdminClient();
+  const [kind, id] = [token.slice(0, 1), token.slice(2)];
+  if (kind === "p") fail("Deleting purchase", (await sb.from("purchases").delete().eq("group_id", id)).error);
+  else if (kind === "a") fail("Deleting record", (await sb.from("activities").delete().eq("id", id)).error);
+  else if (kind === "r") fail("Deleting reading", (await sb.from("drip_readings").delete().eq("id", id)).error);
+  else if (kind === "m") {
+    const { data } = await sb.from("problems").select("photos").eq("id", id).maybeSingle();
+    fail("Deleting problem", (await sb.from("problems").delete().eq("id", id)).error);
+    await removePhotos(((data?.photos as { id: string }[]) ?? []).map((p) => p.id));
+  }
+}
+
+// ── Photos sent to the bot ────────────────────────────────────────────────
+
+export async function uploadPhoto(bytes: Uint8Array): Promise<string> {
+  const id = randomUUID();
+  const { error } = await createAdminClient().storage.from("photos").upload(`${id}.jpg`, bytes, { contentType: "image/jpeg", upsert: false });
+  fail("Uploading photo", error);
+  return id;
+}
+
+export async function removePhotos(ids: string[]) {
+  if (ids.length) await createAdminClient().storage.from("photos").remove(ids.map((id) => `${id}.jpg`));
 }

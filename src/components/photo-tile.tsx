@@ -1,17 +1,7 @@
 import Image from "next/image";
-import { Bug, Leaf, Sprout, Trees } from "lucide-react";
+import { ImageOff } from "lucide-react";
 import { cn } from "@/lib/format";
 import type { Photo } from "@/lib/types";
-import { ChiliIcon } from "./chili-icon";
-
-// Seeded demo photos have no file, so they get placeholder artwork.
-const ART: Record<NonNullable<Photo["subject"]>, { bg: string; Icon: typeof Leaf }> = {
-  leaf: { bg: "from-[#cfe6c3] to-[#8fbf7a]", Icon: Leaf },
-  fruit: { bg: "from-[#f6d3c4] to-[#e08a68]", Icon: ChiliIcon as typeof Leaf },
-  pest: { bg: "from-[#e8e3cf] to-[#bdb38a]", Icon: Bug },
-  plant: { bg: "from-[#dbe8c8] to-[#a6b98a]", Icon: Sprout },
-  field: { bg: "from-[#d5e3d0] to-[#8fae8a]", Icon: Trees },
-};
 
 export function PhotoTile({
   photo,
@@ -22,20 +12,14 @@ export function PhotoTile({
   className?: string;
   showCaption?: boolean;
 }) {
-  const art = ART[photo.subject ?? "field"];
   return (
-    <figure className={cn("relative overflow-hidden rounded-xl bg-surface-2", !photo.url && `bg-linear-to-br ${art.bg}`, className)}>
+    <figure className={cn("relative overflow-hidden rounded-xl bg-surface-2", className)}>
       {photo.url ? (
         <Image src={photo.url} alt={photo.caption || "Farm photo"} fill unoptimized sizes="400px" className="object-cover" />
       ) : (
-        <>
-          <div className="absolute inset-0 grid place-items-center">
-            <art.Icon className="size-1/3 max-h-14 max-w-14 text-black/25" />
-          </div>
-          <span className="absolute right-1.5 top-1.5 rounded bg-black/35 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-white">
-            Demo
-          </span>
-        </>
+        <div className="absolute inset-0 grid place-items-center">
+          <ImageOff className="size-8 text-muted" />
+        </div>
       )}
       {showCaption && photo.caption && (
         <figcaption className="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/60 to-transparent px-2.5 pb-2 pt-6 text-xs leading-snug text-white">
