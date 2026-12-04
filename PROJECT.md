@@ -110,9 +110,9 @@ Bot:  🌶️ Kebun Cili — nak catat apa?
 **📋 Records** (his 5 jobs):
 
 1. **🪣 Stock AB**: A and B are each mixed in their own tank of water (usually 140 L). Sometimes a Baja Tambahan goes into A or B. This is the concentrated stock, not the drip water. The kg of A and B come out of the Baja AB stock. In the bot this is one form, not one question at a time: the button sends a copyable block filled in with the last mix (`A: 14 kg + 140 L`, `A tambahan: …`, `B: …`, `B tambahan: …`). Dad copies it, changes what's different and sends it back; the bot asks only about lines that are missing, Baja Tambahan names not yet in Main Supplies (add / pick / remove) and Baja Tambahan without an amount. Pasting the form without pressing the button works too.
-2. **💧 Daily drip**: litres to the plants, the time, EC and pH.
-3. **🌱 Polybag**: EC and pH at the polybag, morning (pagi) or evening (petang).
-4. **🧪 Racun + Foliar**: one or more products mixed with water and sprayed. Shows the safe-to-harvest date from the longest racun waiting period.
+2. **💧 Daily drip**: the time, EC, pH, how many minutes the drip ran, litres, and a remark. In the bot this is also one copyable form (`Daily drips` / `Time:` / `EC:` / `PH:` / `How many minutes:` / `Litre:` / `Remark:`), with the time filled in; blank lines are simply not recorded. Pasting the form without pressing the button works too.
+3. **🌱 Polybag**: EC and pH at the polybag, morning (pagi) or evening (petang). Several polybags are measured each time (up to 5). In the bot: Pagi / Petang button → how many polybags (1–5) → a copyable form with one line per polybag (`Polybag 1 - EC: 2.4 PH: 5.9`) and a Remark. The record keeps every polybag; its EC / pH are the average, which the charts use.
+4. **🧪 Racun + Foliar**: one or more products mixed together in one tank of water and sprayed, plus how many polybags were sprayed (starts at 4,488 and keeps the last number). Shows the safe-to-harvest date from the longest racun waiting period. In the bot: tick every product used (buttons tick on / off) → ➡️ Seterusnya → a copyable form with a line per ticked product (`Confidor: ml`), `Air (water): L`, `Total poly bags:` and `Remark:`.
 5. **⚠️ Problem**: a photo, what's wrong, and dad's solution. After saving, the bot shows similar past problems and their solutions ("Pernah jadi sebelum ni").
 
 Each step offers buttons ("Macam dulu" = same as last time, 140 L, Skip...) and also accepts typing. The summary is confirmed with ✅ Betul, simpan / 🔁 Ulang / ❌ Batal. After saving, the reply shows the stock left of the products used, plus `↩️ Salah? Padam` (undo) and `🏠 Menu`.
@@ -146,8 +146,8 @@ How the farm works: chili grows in **polybags on drip**. **No money (RM)** anywh
 | Main Supplies purchase | `purchases` | product, amount (in the product's unit; Baja AB in sets), day |
 | Product | `products` | name, category (`racun` / `foliar` / `baja_tambahan` / `baja_ab`), unit, active ingredient + waiting period (racun), notes |
 | Stock AB | `activities`, type `stock_ab` | Baja AB product, A kg + water A (L) + Baja Tambahan in A, B kg + water B (L) + Baja Tambahan in B (product + amount) |
-| Daily drip | `drip_readings`, kind `drip` | time, litres, EC, pH |
-| Polybag | `drip_readings`, kind `polybag` | time, morning / evening, EC, pH |
+| Daily drip | `drip_readings`, kind `drip` | time, EC, pH, minutes, litres, remark (`notes`) |
+| Polybag | `drip_readings`, kind `polybag` | time, morning / evening, each polybag's EC / pH (`samples`), their average (EC, pH), remark (`notes`) |
 | Racun + Foliar | `activities`, type `spray` | products + amounts, water (L), pest / reason, safe-to-harvest date |
 | Problem | `problems` | photos, what's wrong (`title`), `solution`, date |
 

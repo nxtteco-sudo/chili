@@ -48,6 +48,7 @@ export type SprayDetails = {
   items: Item[];
   waterL?: number;
   target?: string; // pest or reason
+  polybags?: number; // how many polybags were sprayed
   safeHarvestOn: string; // YYYY-MM-DD, from the longest racun waiting period
 };
 
@@ -81,14 +82,20 @@ export type Activity =
 export type ReadingKind = "drip" | "polybag";
 export type Period = "morning" | "evening";
 
+// One polybag's reading within a polybag check.
+export type Sample = { ec?: number; ph?: number };
+
 export type Reading = {
   id: string;
   kind: ReadingKind;
   occurredAt: string;
   litres?: number;
+  minutes?: number; // how long the drip ran (daily drip)
   ec?: number;
   ph?: number;
   period?: Period;
+  notes?: string; // remark
+  samples?: Sample[]; // polybag: each polybag measured (ec / ph above are their average)
   rawMessage?: string;
 };
 

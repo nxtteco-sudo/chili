@@ -104,6 +104,7 @@ function Details({ activity, products, today }: { activity: Activity; products: 
           </Field>
         </div>
         <Field label="Water">{s.waterL !== undefined ? formatQty(s.waterL, "L") : undefined}</Field>
+        <Field label="Polybags sprayed">{s.polybags?.toLocaleString("en-MY")}</Field>
         <Field label="Pest / reason">{s.target}</Field>
         <div className="col-span-2">
           <Field label="Safe to harvest from">

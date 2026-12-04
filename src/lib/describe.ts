@@ -2,7 +2,7 @@ import { addDays } from "./dates";
 import { PERIOD_LABEL } from "./labels";
 import { formatQty } from "./format";
 import { friendlyQty } from "./units";
-import type { Activity, Item, Product, Purchase, Reading } from "./types";
+import type { Activity, Item, Product, Purchase, Reading, Sample } from "./types";
 
 // One-line title + detail for lists, shared by the dashboard and the bot.
 
@@ -15,7 +15,12 @@ export function describeActivity(a: Activity, products: Product[]) {
     const s = a.spray;
     return {
       title: s.items.map((x) => nameOf(products, x.productId)).join(" + ") || "Racun + Foliar",
-      detail: [s.items.map((x) => friendlyQty(x.quantity, x.unit)).join(" + "), s.waterL && `${formatQty(s.waterL, "L")} water`, s.target]
+      detail: [
+        s.items.map((x) => friendlyQty(x.quantity, x.unit)).join(" + "),
+        s.waterL && `${formatQty(s.waterL, "L")} water`,
+        s.polybags && `${s.polybags.toLocaleString("en-MY")} polybags`,
+        s.target,
+      ]
         .filter(Boolean)
         .join(" · "),
     };
@@ -34,12 +39,20 @@ export function describeActivity(a: Activity, products: Product[]) {
 }
 
 export function describeReading(r: Reading) {
-  const values = [r.litres !== undefined && formatQty(r.litres, "L"), r.ec !== undefined && `EC ${r.ec}`, r.ph !== undefined && `pH ${r.ph}`]
+  const values = [
+    r.litres !== undefined && formatQty(r.litres, "L"),
+    r.minutes !== undefined && `${formatQty(r.minutes, "min")}`,
+    r.ec !== undefined && `EC ${r.ec}`,
+    r.ph !== undefined && `pH ${r.ph}`,
+  ]
     .filter(Boolean)
     .join(" · ");
-  return r.kind === "drip"
-    ? { title: `Daily drip · ${values}`, detail: "Water going to the plants" }
-    : { title: `Polybag ${r.period ? PERIOD_LABEL[r.period].toLowerCase() : ""} · ${values}`.replace("  ", " "), detail: "Measured at the polybag" };
+  if (r.kind === "drip") return { title: `Daily drip · ${values}`, detail: r.notes || "Water going to the plants" };
+  const bags = r.samples?.length ?? 0;
+  return {
+    title: `Polybag ${r.period ? PERIOD_LABEL[r.period].toLowerCase() : ""} · ${bags > 1 ? "avg " : ""}${values}${bags > 1 ? ` (${bags} bags)` : ""}`.replace("  ", " "),
+    detail: r.notes || "Measured at the polybag",
+  };
 }
 
 export function describePurchase(p: Purchase, products: Product[]) {
@@ -51,3 +64,11 @@ export function safeHarvestOn(day: string, items: Item[], products: Product[]) {
   const wait = Math.max(0, ...items.map((x) => products.find((p) => p.id === x.productId)?.phiDays ?? 0));
   return addDays(day, wait);
 }
+
+// Average of the polybags that have a value, to 2 decimals.
+export function average(values: (number | undefined)[]) {
+  const got = values.filter((v): v is number => v !== undefined);
+  return got.length ? Math.round((got.reduce((s, v) => s + v, 0) / got.length) * 100) / 100 : undefined;
+}
+
+export const sampleText = (s: Sample) => [s.ec !== undefined && `EC ${s.ec}`, s.ph !== undefined && `pH ${s.ph}`].filter(Boolean).join(" · ");

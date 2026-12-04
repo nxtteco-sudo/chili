@@ -115,6 +115,7 @@ export function toActivity(r: Row): Activity {
       items: (d.items as Item[]) ?? [],
       waterL: optNum(d.waterL),
       target: opt(d.target),
+      polybags: optNum(d.polybags),
       safeHarvestOn: d.safeHarvestOn as string,
     },
   };
@@ -134,9 +135,12 @@ export const toReading = (r: Row): Reading => ({
   kind: (r.kind as Reading["kind"]) ?? "drip",
   occurredAt: farmIso(r.occurred_at as string),
   litres: optNum(r.litres),
+  minutes: optNum(r.minutes),
   ec: optNum(r.ec),
   ph: optNum(r.ph),
   period: opt(r.period),
+  notes: opt(r.notes),
+  samples: opt(r.samples),
   rawMessage: opt(r.raw_message),
 });
 export const fromReading = (d: Reading) => ({
@@ -144,9 +148,12 @@ export const fromReading = (d: Reading) => ({
   kind: d.kind,
   occurred_at: d.occurredAt,
   litres: d.litres ?? null,
+  minutes: d.minutes ?? null,
   ec: d.ec ?? null,
   ph: d.ph ?? null,
   period: d.period ?? null,
+  notes: d.notes ?? null,
+  samples: d.samples ?? null,
   raw_message: d.rawMessage ?? null,
 });
 

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { FARM_TZ, addDays, atTime, dayKey, formatShort } from "@/lib/dates";
-import { itemText, safeHarvestOn } from "@/lib/describe";
+import { average, itemText, safeHarvestOn, sampleText } from "@/lib/describe";
 import { formatQty } from "@/lib/format";
-import { AB_SET_KG, CATEGORIES, CATEGORY_LABEL, PERIOD_MALAY, STOCK_TANK_L, UNITS, periodOfTime } from "@/lib/labels";
+import { AB_SET_KG, CATEGORIES, CATEGORY_LABEL, MAX_BAGS, PERIOD_MALAY, TOTAL_POLYBAGS, STOCK_TANK_L, UNITS, periodOfTime } from "@/lib/labels";
 import { convertQty, friendlyQty, parseAmount } from "@/lib/units";
-import type { Category, Item, Period, Product } from "@/lib/types";
+import type { Category, Item, Period, Product, Sample } from "@/lib/types";
 import type { Catalog, Save } from "./store";
 
 // Guided "one question at a time" flows for Main Supplies and the 5 Records.
@@ -13,7 +13,7 @@ import type { Catalog, Save } from "./store";
 
 export type Draft = Record<string, unknown>;
 export type FlowCtx = { draft: Draft; catalog: Catalog; today: string; nowTime: string };
-export type Option = { label: string; value: string };
+export type Option = { label: string; value: string; wide?: boolean }; // wide: a button on its own row
 
 export const SKIP = "__skip";
 export const DONE = "__done";
@@ -38,6 +38,8 @@ export type Step = {
   after?: (fc: FlowCtx) => { goto: string; clear: string[] } | undefined;
   // This step takes photos (Problem).
   photo?: boolean;
+  // Buttons tick on / off (kept in draft.picked) until the DONE button is tapped.
+  multi?: boolean;
 };
 
 export type FlowId = "supply" | "stock_ab" | "drip" | "polybag" | "spray" | "problem";
@@ -68,14 +70,15 @@ const number = (max: number, example = "20") => (t: string): Parsed => {
   const n = Number(t.replace(/[^\d.,]/g, "").replace(",", "."));
   return Number.isFinite(n) && n > 0 && n <= max ? { value: n } : { error: `Taip nombor sahaja, contoh: ${example} (numbers only)` };
 };
-const optionalNumber = (max: number, example: string) => (t: string): Parsed => (t === SKIP ? { value: undefined } : number(max, example)(t));
 const text = (max: number) => (t: string): Parsed =>
   t.trim().length === 0 ? { error: "Taip sesuatu. (Type something.)" } : t.trim().length <= max ? { value: t.trim() } : { error: "Terlalu panjang. (Too long.)" };
 
 const chunk = <T,>(list: T[], size: number) => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, i * size + size));
-export const rows = (options: Option[], perRow = 2) => chunk(options, perRow);
+export const rows = (options: Option[], perRow = 2) => [
+  ...chunk(options.filter((o) => !o.wide), perRow),
+  ...options.filter((o) => o.wide).map((o) => [o]),
+];
 
-const skipOption: Option = { label: "⏭️ Skip", value: SKIP };
 const lines = (...l: (string | false | undefined | null)[]) => l.filter(Boolean).join("\n");
 const round = (n: number) => Math.round(n * 1000) / 1000;
 const unique = <T,>(list: T[]) => [...new Set(list)];
@@ -142,12 +145,6 @@ const whenLabel = (fc: FlowCtx) => {
 };
 // Today: the time now. An earlier day: 8 am (the exact time isn't known).
 const occurredAt = (fc: FlowCtx) => atTime(dayOf(fc), (fc.draft.daysAgo as number) ? "08:00" : fc.nowTime);
-
-const ecStep: Step = {
-  key: "ec",
-  ask: () => ({ text: "⚡ Bacaan EC? Taip nombor, contoh 1.8 (EC reading)", options: [skipOption] }),
-  parse: optionalNumber(20, "1.8"),
-};
 
 // ── 📦 Main Supplies ───────────────────────────────────────────────────────
 
@@ -531,52 +528,195 @@ const stockAb: Flow = {
 };
 
 // ── 💧 Daily drip ──────────────────────────────────────────────────────────
+// One form, like Stock AB: he copies it, fills in the numbers and sends it back.
+// A blank line means "not measured".
 
-const lastDrip = (fc: FlowCtx) => fc.catalog.readings.find((r) => r.kind === "drip" && r.litres !== undefined);
+type DripField = "time" | "ec" | "ph" | "minutes" | "litres" | "notes";
+export type DripForm = { time?: string; ec?: number; ph?: number; minutes?: number; litres?: number; notes?: string };
+
+const DRIP_LABELS: [DripField, RegExp][] = [
+  ["time", /^(time|masa|pukul|jam)$/i],
+  ["ec", /^ec$/i],
+  ["ph", /^ph$/i],
+  ["minutes", /^(how\s*many\s*min(ute)?s?|berapa\s*minit|min(ute)?s?|minit)$/i],
+  ["litres", /^(litres?|liters?|ltr|l|berapa\s*liter)$/i],
+  ["notes", /^(remarks?|catatan|nota|notes?)$/i],
+];
+const firstNumber = (v: string) => {
+  const m = v.match(/\d+(?:[.,]\d+)?/);
+  return m ? num(m[0]) : undefined;
+};
+
+// Reads the form. Undefined when the text isn't a drip form at all.
+export function parseDripForm(text: string): { form: DripForm } | { error: string } | undefined {
+  const form: DripForm = {};
+  const errors: string[] = [];
+  const seen: DripField[] = [];
+  let header = false;
+  let field: DripField | undefined;
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+    if (!line) continue;
+    if (/^(daily\s*drips?|titisan(\s*harian)?)\b/i.test(line)) {
+      header = true;
+      continue;
+    }
+    const m = line.match(/^([^:=]+?)\s*[:=]\s*(.*)$/);
+    field = m ? DRIP_LABELS.find(([, re]) => re.test(m[1].trim()))?.[0] : undefined;
+    // Extra lines after "Remark:" belong to the remark.
+    if (!field) {
+      if (seen.at(-1) === "notes") form.notes = [form.notes, line].filter(Boolean).join("\n");
+      continue;
+    }
+    seen.push(field);
+    const v = m![2].trim();
+    if (!v || (field !== "notes" && /^-+$/.test(v))) continue;
+    if (field === "notes") {
+      if (!NONE.test(v)) form.notes = v.slice(0, 1000);
+    } else if (field === "time") {
+      const t = parseTime(v.replace(/\s+/g, ""));
+      if (t) form.time = t;
+      else errors.push(`Time "${v}": contoh 10am atau 14:30`);
+    } else {
+      const max = { ec: 20, ph: 14, minutes: 1440, litres: 1_000_000 }[field];
+      const n = firstNumber(v);
+      if (n !== undefined && n > 0 && n <= max) form[field] = n;
+      else errors.push(`${field === "ec" ? "EC" : field === "ph" ? "PH" : field === "minutes" ? "How many minutes" : "Litre"} "${v}": taip nombor`);
+    }
+  }
+  const drip = seen.some((f) => f === "time" || f === "minutes" || f === "litres" || f === "notes");
+  if (!header && !(seen.length >= 2 && drip)) return undefined;
+  if (errors.length) return { error: `⚠️ Tak faham: (Couldn't read)\n${errors.map((e) => `• ${e}`).join("\n")}\n\nBetulkan dan hantar semula. (Fix and send again.)` };
+  if (form.ec === undefined && form.ph === undefined && form.minutes === undefined && form.litres === undefined)
+    return { error: "Isi sekurang-kurangnya satu: EC, PH, minit atau liter. (Fill in at least one.)" };
+  return { form };
+}
+
+export const looksLikeDripForm = (text: string) => parseDripForm(text) !== undefined;
+
+const dripTemplate = (fc: FlowCtx) => lines("Daily drips", `Time: ${fc.nowTime}`, "EC: ", "PH: ", "How many minutes: ", "Litre: ", "Remark: ");
 
 const drip: Flow = {
   id: "drip",
   title: "💧 Titisan harian (Daily drip)",
   steps: [
     {
-      key: "litres",
-      ask: (fc) => {
-        const last = lastDrip(fc)?.litres;
-        return { text: "💧 Berapa liter air ke titisan? (Litres)", options: last ? [{ label: `Macam dulu: ${formatQty(last, "L")}`, value: String(last) }] : [] };
-      },
-      parse: number(1_000_000, "500"),
-    },
-    {
-      key: "time",
-      ask: (fc) => ({ text: "🕐 Pukul berapa? Contoh: 10am, 2.30pm (Time)", options: [{ label: `Sekarang (${fc.nowTime})`, value: fc.nowTime }] }),
+      key: "form",
+      ask: (fc) => ({
+        text: lines(
+          "📝 Tekan borang di bawah untuk salin, isi, kemudian hantar.",
+          "(Tap the form to copy it, fill it in, send it back.)",
+          "",
+          "Yang tak diukur, biar kosong. (Leave blank what you didn't measure.)",
+        ),
+        form: dripTemplate(fc),
+      }),
       parse: (t) => {
-        const time = parseTime(t);
-        return time ? { value: time } : { error: "Taip masa, contoh: 10am atau 14:30 (time)" };
+        const r = parseDripForm(t);
+        if (!r) return { error: "Salin borang di atas, isi dan hantar. (Copy the form above, fill it in, send it.)" };
+        return "error" in r ? r : { value: r.form };
+      },
+      apply: (fc, value) => {
+        const f = value as DripForm;
+        Object.assign(fc.draft, f, { time: f.time ?? fc.nowTime, form: true });
       },
     },
-    ecStep,
-    { key: "ph", ask: () => ({ text: "🧪 Bacaan pH? Taip nombor, contoh 6.0 (pH reading)", options: [skipOption] }), parse: optionalNumber(14, "6.0") },
   ],
   summary: (fc) => {
-    const d = fc.draft as { litres: number; time: string; ec?: number; ph?: number };
+    const d = fc.draft as DripForm & { time: string };
     return lines(
       "💧 TITISAN HARIAN — semak dulu: (check first)",
       `📅 ${formatShort(fc.today)}, ${d.time}`,
-      `💧 ${formatQty(d.litres, "L")}`,
-      (d.ec !== undefined || d.ph !== undefined) && `⚡ EC ${d.ec ?? "-"}   🧪 pH ${d.ph ?? "-"}`,
+      `⚡ EC ${d.ec ?? "-"}   🧪 pH ${d.ph ?? "-"}`,
+      `⏱️ ${d.minutes !== undefined ? formatQty(d.minutes, "minit") : "-"}   💧 ${d.litres !== undefined ? formatQty(d.litres, "L") : "-"}`,
+      d.notes && `📝 ${d.notes}`,
     );
   },
   build: (fc) => {
-    const d = fc.draft as { litres: number; time: string; ec?: number; ph?: number };
-    return { kind: "reading", reading: { id: randomUUID(), kind: "drip", occurredAt: atTime(fc.today, d.time), litres: d.litres, ec: d.ec, ph: d.ph } };
+    const d = fc.draft as DripForm & { time: string };
+    return {
+      kind: "reading",
+      reading: { id: randomUUID(), kind: "drip", occurredAt: atTime(fc.today, d.time), litres: d.litres, minutes: d.minutes, ec: d.ec, ph: d.ph, notes: d.notes },
+    };
   },
 };
 
 // ── 🌱 Polybag (morning / evening) ────────────────────────────────────────
+// Pagi / petang, how many polybags (1–5), then one form line per polybag.
+
+export type PolybagForm = { period?: Period; samples: Sample[]; notes?: string };
 
 // If he logs the morning reading in the afternoon, it is put at 8 am (5 pm for evening).
 const polybagTime = (fc: FlowCtx, period: Period) =>
   periodOfTime(fc.nowTime) === period ? atTime(fc.today, fc.nowTime) : atTime(fc.today, period === "morning" ? "08:00" : "17:00");
+
+const periodWord = (v: string): Period | undefined =>
+  /^(pagi|morning|am)$/i.test(v.trim()) ? "morning" : /^(petang|ptg|evening|pm|malam)$/i.test(v.trim()) ? "evening" : undefined;
+
+// Reads the form. Undefined when the text isn't a polybag form at all.
+export function parsePolybagForm(text: string): { form: PolybagForm } | { error: string } | undefined {
+  const form: PolybagForm = { samples: [] };
+  const errors: string[] = [];
+  let header = false;
+  let bagLines = 0;
+  let inRemark = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+    if (!line) continue;
+    if (/^polybag\s*reading\b/i.test(line)) {
+      header = true;
+      continue;
+    }
+    const bag = line.match(/^(?:polybag|pb|bag)\s*(\d+)\b/i);
+    if (bag) {
+      inRemark = false;
+      bagLines++;
+      // EC is what sits between "EC:" and "PH:"; PH is the rest of the line.
+      const clean = (v = "") => v.trim().replace(/^[,;/|-]+|[,;/|-]+$/g, "").trim();
+      const ec = clean(line.match(/\bec\s*[:=]?(.*?)(?=\bph\b|$)/i)?.[1]);
+      const ph = clean(line.match(/\bph\s*[:=]?(.*)$/i)?.[1]);
+      const sample: Sample = {};
+      for (const [key, v, max] of [["ec", ec, 20], ["ph", ph, 14]] as const) {
+        if (!v || /^-+$/.test(v)) continue;
+        const m = v.match(/^(\d+(?:[.,]\d+)?)\s*[a-z/]*$/i); // "2.4" or "2.4 mS"
+        const n = m ? num(m[1]) : NaN;
+        if (Number.isFinite(n) && n > 0 && n <= max) sample[key] = n;
+        else errors.push(`Polybag ${bag[1]} ${key === "ec" ? "EC" : "PH"} "${v}": taip nombor`);
+      }
+      if (sample.ec !== undefined || sample.ph !== undefined) form.samples.push(sample);
+      continue;
+    }
+    const m = line.match(/^([^:=]+?)\s*[:=]\s*(.*)$/);
+    const label = m?.[1].trim().toLowerCase();
+    if (m && /^(time|masa|waktu)$/.test(label!)) {
+      inRemark = false;
+      const p = periodWord(m[2]);
+      if (p) form.period = p;
+      else if (m[2].trim() && !/pagi\s*\/\s*petang/i.test(m[2])) errors.push(`Time "${m[2].trim()}": tulis Pagi atau Petang`);
+    } else if (m && /^(remarks?|catatan|nota|notes?)$/.test(label!)) {
+      inRemark = true;
+      if (m[2].trim() && !NONE.test(m[2].trim())) form.notes = m[2].trim().slice(0, 1000);
+    } else if (inRemark) form.notes = [form.notes, line].filter(Boolean).join("\n").slice(0, 1000);
+  }
+  if (!header && bagLines === 0) return undefined;
+  if (errors.length) return { error: `⚠️ Tak faham: (Couldn't read)\n${errors.map((e) => `• ${e}`).join("\n")}\n\nBetulkan dan hantar semula. (Fix and send again.)` };
+  if (form.samples.length === 0) return { error: "Isi EC atau PH sekurang-kurangnya satu polybag. (Fill in at least one polybag.)" };
+  if (form.samples.length > 10) return { error: "Maksimum 10 polybag. (10 at most.)" };
+  return { form };
+}
+
+export const looksLikePolybagForm = (text: string) => parsePolybagForm(text) !== undefined;
+
+const polybagTemplate = (fc: FlowCtx) => {
+  const n = (fc.draft.count as number) ?? 1;
+  return lines(
+    "Polybag Reading",
+    `Time: ${PERIOD_MALAY[fc.draft.period as Period]}`,
+    ...Array.from({ length: n }, (_, i) => `Polybag ${i + 1} - EC:  PH: `),
+    "Remark: ",
+  );
+};
+const samplesOf = (fc: FlowCtx) => (fc.draft.samples as Sample[] | undefined) ?? [];
 
 const polybag: Flow = {
   id: "polybag",
@@ -589,44 +729,181 @@ const polybag: Flow = {
         return { text: "🌱 Bacaan pagi atau petang? (Morning or evening?)", options: order.map((p) => ({ label: `${p === "morning" ? "🌅" : "🌇"} ${PERIOD_MALAY[p]}`, value: p })) };
       },
       parse: (t) => {
-        const s = t.trim().toLowerCase();
-        if (["morning", "pagi"].includes(s)) return { value: "morning" };
-        if (["evening", "petang", "ptg"].includes(s)) return { value: "evening" };
-        return { error: "Pilih Pagi atau Petang. (Pick a button.)" };
+        const p = periodWord(t);
+        return p ? { value: p } : { error: "Pilih Pagi atau Petang. (Pick a button.)" };
       },
     },
-    ecStep,
     {
-      key: "ph",
-      ask: () => ({ text: "🧪 Bacaan pH? Taip nombor, contoh 6.0 (pH reading)", options: [skipOption] }),
-      parse: (t, fc) => {
-        if (t === SKIP && fc.draft.ec === undefined) return { error: "Isi EC atau pH, sekurang-kurangnya satu. (Enter EC or pH.)" };
-        return optionalNumber(14, "6.0")(t);
+      key: "count",
+      ask: () => ({
+        text: "🔢 Berapa polybag diukur? (How many polybags?)",
+        options: Array.from({ length: MAX_BAGS }, (_, i) => ({ label: String(i + 1), value: String(i + 1) })),
+      }),
+      parse: (t) => {
+        const n = Number(t.trim());
+        return Number.isInteger(n) && n >= 1 && n <= MAX_BAGS ? { value: n } : { error: `Pilih 1 hingga ${MAX_BAGS}. (Pick a button.)` };
+      },
+    },
+    {
+      key: "form",
+      ask: (fc) => ({
+        text: lines(
+          "📝 Tekan borang di bawah untuk salin, isi EC dan PH, kemudian hantar.",
+          "(Tap the form to copy it, fill in EC and PH, send it back.)",
+        ),
+        form: polybagTemplate(fc),
+      }),
+      parse: (t) => {
+        const r = parsePolybagForm(t);
+        if (!r) return { error: "Salin borang di atas, isi dan hantar. (Copy the form above, fill it in, send it.)" };
+        return "error" in r ? r : { value: r.form };
+      },
+      apply: (fc, value) => {
+        const f = value as PolybagForm;
+        if (f.period) fc.draft.period = f.period;
+        fc.draft.samples = f.samples;
+        if (f.notes) fc.draft.notes = f.notes;
+        fc.draft.form = true;
       },
     },
   ],
   summary: (fc) => {
-    const d = fc.draft as { period: Period; ec?: number; ph?: number };
+    const d = fc.draft as { period: Period; notes?: string };
+    const samples = samplesOf(fc);
     return lines(
       "🌱 POLYBAG — semak dulu: (check first)",
       `📅 ${formatShort(fc.today)}, ${PERIOD_MALAY[d.period].toLowerCase()}`,
-      `⚡ EC ${d.ec ?? "-"}   🧪 pH ${d.ph ?? "-"}`,
+      ...samples.map((s, i) => `${i + 1}. ${sampleText(s)}`),
+      samples.length > 1 && `📊 Purata (average): ${sampleText({ ec: average(samples.map((s) => s.ec)), ph: average(samples.map((s) => s.ph)) })}`,
+      d.notes && `📝 ${d.notes}`,
     );
   },
   build: (fc) => {
-    const d = fc.draft as { period: Period; ec?: number; ph?: number };
-    return { kind: "reading", reading: { id: randomUUID(), kind: "polybag", occurredAt: polybagTime(fc, d.period), period: d.period, ec: d.ec, ph: d.ph } };
+    const d = fc.draft as { period: Period; notes?: string };
+    const samples = samplesOf(fc);
+    return {
+      kind: "reading",
+      reading: {
+        id: randomUUID(),
+        kind: "polybag",
+        occurredAt: polybagTime(fc, d.period),
+        period: d.period,
+        ec: average(samples.map((s) => s.ec)),
+        ph: average(samples.map((s) => s.ph)),
+        samples,
+        notes: d.notes,
+      },
+    };
   },
 };
 
 // ── 🧪 Racun + Foliar ─────────────────────────────────────────────────────
+// Tick every product used today, then one form: an amount per product, the water
+// they were mixed in (one tank), how many polybags were sprayed, and a remark.
 
-const TARGETS = ["Thrips", "Kulat", "Tungau", "Ulat", "Lalat putih", "Kutu daun"];
+export type SprayForm = { items: Item[]; waterL?: number; polybags?: number; notes?: string };
+
 const sprayItems = (fc: FlowCtx) => (fc.draft.items as Item[] | undefined) ?? [];
 const sprayPool = (fc: FlowCtx) => fc.catalog.products.filter((p) => p.category === "racun" || p.category === "foliar");
-const lastSprayWith = (fc: FlowCtx, productId: unknown) =>
-  fc.catalog.activities.flatMap((a) => (a.type === "spray" ? a.spray.items : [])).find((x) => x.productId === productId);
-const lastSpray = (fc: FlowCtx) => fc.catalog.activities.find((a) => a.type === "spray");
+const lastSpray = (fc: FlowCtx) => {
+  const a = fc.catalog.activities.find((a) => a.type === "spray");
+  return a?.type === "spray" ? a.spray : undefined;
+};
+const picked = (fc: FlowCtx) => (fc.draft.picked as string[] | undefined) ?? [];
+
+// Most recently used first, so his usual products are at the top.
+function rankedPool(fc: FlowCtx) {
+  const used = fc.catalog.activities.flatMap((a) => (a.type === "spray" ? a.spray.items.map((x) => x.productId) : []));
+  const rank = (p: Product) => (used.includes(p.id) ? used.indexOf(p.id) : 9999);
+  const cat = (p: Product) => (p.category === "racun" ? 0 : 1);
+  return sprayPool(fc).sort((a, z) => rank(a) - rank(z) || cat(a) - cat(z) || a.name.localeCompare(z.name));
+}
+
+// "50 ml", "ml 50", "50", "0.5 L / 200 L" → the amount (anything after "/" is ignored).
+function amountText(v: string) {
+  const first = v.split("/")[0];
+  const n = first.match(/\d+(?:[.,]\d+)?/)?.[0];
+  if (!n) return undefined;
+  const unit = first.replace(n, "").match(/\b(ml|l|liter|litre|g|gm|gram|kg)\b/i)?.[1] ?? "";
+  return `${n} ${unit}`.trim();
+}
+
+// Reads the form. Undefined when the text isn't a Racun + Foliar form at all.
+export function parseSprayForm(text: string, pool: Product[]): { form: SprayForm } | { error: string } | undefined {
+  const form: SprayForm = { items: [] };
+  const errors: string[] = [];
+  let header = false;
+  let productLines = 0;
+  let inRemark = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+    if (!line) continue;
+    if (/^racun\s*(\+|&|dan)?\s*foliar\b/i.test(line)) {
+      header = true;
+      continue;
+    }
+    const m = line.match(/^([^:=]+?)\s*[:=]\s*(.*)$/);
+    if (!m) {
+      if (inRemark) form.notes = [form.notes, line].filter(Boolean).join("\n").slice(0, 1000);
+      continue;
+    }
+    inRemark = false;
+    const label = m[1].trim();
+    const v = m[2].trim();
+    if (/^(remarks?|catatan|nota|notes?)$/i.test(label)) {
+      inRemark = true;
+      if (v && !NONE.test(v)) form.notes = v.slice(0, 1000);
+    } else if (/^(air|water|air\s*\(water\)|water\s*\(air\))$/i.test(label)) {
+      const n = v.match(/\d+(?:[.,]\d+)?/)?.[0];
+      if (!n) continue;
+      if (num(n) > 0 && num(n) <= 100_000) form.waterL = num(n);
+      else errors.push(`Air "${v}": taip liter, contoh 200`);
+    } else if (/^(total\s*)?(poly\s*bags?|polybags?)$/i.test(label)) {
+      const n = v.replace(/[,\s]/g, "").match(/^\d+$/)?.[0];
+      if (!v) continue;
+      if (n && Number(n) > 0 && Number(n) <= 1_000_000) form.polybags = Number(n);
+      else errors.push(`Total poly bags "${v}": taip nombor`);
+    } else {
+      const found = matchProduct(label, pool);
+      if (!found) {
+        errors.push(`"${label}" tak jumpa dalam Main Supplies`);
+        continue;
+      }
+      if ("error" in found) {
+        errors.push(found.error);
+        continue;
+      }
+      productLines++;
+      const amount = amountText(v);
+      if (!amount) {
+        // Left blank (only the unit): not used today.
+        if (v && !/^(ml|g|l|kg)?\s*(\/\s*l?)?$/i.test(v)) errors.push(`${found.product.name} "${v}": taip berapa ${found.product.unit}`);
+        continue;
+      }
+      const r = amountFor(found.product, amount);
+      if ("error" in r) errors.push(`${found.product.name}: ${r.error}`);
+      else form.items.push({ productId: found.product.id, quantity: r.value as number, unit: found.product.unit });
+    }
+  }
+  if (!header && productLines === 0) return undefined;
+  if (errors.length) return { error: `⚠️ Tak faham: (Couldn't read)\n${errors.map((e) => `• ${e}`).join("\n")}\n\nBetulkan dan hantar semula. (Fix and send again.)` };
+  if (form.items.length === 0) return { error: "Isi berapa ml / g sekurang-kurangnya satu produk. (Fill in at least one amount.)" };
+  return { form };
+}
+
+export const looksLikeSprayForm = (text: string) => text.split("\n").some((l) => /^[^\p{L}\p{N}]*racun\s*(\+|&|dan)?\s*foliar\s*$/iu.test(l.trim()));
+
+const sprayTemplate = (fc: FlowCtx) =>
+  lines(
+    "Racun + Foliar",
+    ...picked(fc).map((id) => {
+      const p = productById(fc, id)!;
+      return `${p.name}: ${p.unit}`;
+    }),
+    "Air (water): L",
+    `Total poly bags: ${lastSpray(fc)?.polybags ?? TOTAL_POLYBAGS}`,
+    "Remark: ",
+  );
 
 const spray: Flow = {
   id: "spray",
@@ -634,89 +911,82 @@ const spray: Flow = {
   steps: [
     {
       key: "pick",
-      skip: (fc) => fc.draft.more === DONE,
+      multi: true,
+      // A typed sentence the AI already read has its products.
+      skip: (fc) => sprayItems(fc).length > 0,
       ask: (fc) => {
-        const added = sprayItems(fc).map((x) => x.productId);
-        // Most recently used first, so the usual products are one tap away.
-        const used = fc.catalog.activities.flatMap((a) => (a.type === "spray" ? a.spray.items.map((x) => x.productId) : []));
-        const rank = (p: Product) => (used.includes(p.id) ? used.indexOf(p.id) : 9999);
-        const pool = sprayPool(fc).filter((p) => !added.includes(p.id)).sort((a, z) => rank(a) - rank(z) || a.name.localeCompare(z.name));
+        const pool = rankedPool(fc);
+        const on = picked(fc);
+        if (pool.length === 0) return { text: "Belum ada racun / foliar. Tambah dulu di 📦 Main Supplies. (No products yet.)" };
         return {
-          text: pool.length
-            ? added.length
-              ? "🧪 Produk seterusnya? (Next product?)"
-              : "🧪 Racun / foliar apa? Pilih satu dulu, boleh tambah lagi lepas ni.\n(Pick one; you can add more after.)"
-            : "Belum ada racun / foliar. Tambah dulu di 📦 Main Supplies. (No products yet.)",
-          options: pool.slice(0, 10).map((p) => ({ label: `${p.category === "foliar" ? "🍃" : "🐛"} ${p.name}`, value: p.id })),
+          text: lines(
+            "🧪 Tekan semua yang dipakai hari ini, kemudian Seterusnya.",
+            "(Tick everything used today, then Next.)",
+            on.length > 0 && `\nDipilih: ${on.map((id) => productById(fc, id)?.name).join(", ")}`,
+          ),
+          options: [
+            ...pool.map((p) => ({ label: `${on.includes(p.id) ? "✅" : p.category === "foliar" ? "🍃" : "🐛"} ${p.name}`, value: p.id })),
+            { label: "➡️ Seterusnya (next)", value: DONE, wide: true },
+          ],
         };
       },
+      // Typed names ("Confidor, Calboron") work as well as the buttons.
       parse: (t, fc) => {
-        const found = matchProduct(t, sprayPool(fc));
-        if (found) return "product" in found ? { value: found.product.id } : found;
-        return { error: "Tak jumpa produk tu. Pilih butang, atau tambah dulu di 📦 Main Supplies. (Not found.)" };
+        if (t === DONE) return picked(fc).length ? { value: picked(fc) } : { error: "Tekan sekurang-kurangnya satu produk dulu. (Tick at least one.)" };
+        const ids: string[] = [];
+        for (const name of t.split(/[,+\n]|\s+dan\s+/i).map((x) => x.trim()).filter(Boolean)) {
+          const found = matchProduct(name, sprayPool(fc));
+          if (!found) return { error: `"${name}" tak jumpa. Tekan butang, atau tambah dulu di 📦 Main Supplies. (Not found.)` };
+          if ("error" in found) return found;
+          ids.push(found.product.id);
+        }
+        return ids.length ? { value: unique([...picked(fc), ...ids]) } : { error: "Tekan butang. (Tick the products.)" };
       },
-    },
-    {
-      key: "qty",
-      skip: (fc) => fc.draft.more === DONE,
-      ask: (fc) => {
-        const p = productById(fc, fc.draft.pick)!;
-        const last = lastSprayWith(fc, p.id);
-        return {
-          text: `📏 Berapa ${p.unit} ${p.name}? (Amount)`,
-          options: last ? [{ label: `Macam dulu: ${friendlyQty(last.quantity, last.unit)}`, value: String(last.quantity) }] : [],
-        };
-      },
-      parse: (t, fc) => amountFor(productById(fc, fc.draft.pick), t),
       apply: (fc, value) => {
-        const p = productById(fc, fc.draft.pick)!;
-        fc.draft.items = [...sprayItems(fc), { productId: p.id, quantity: value as number, unit: p.unit }];
-        fc.draft.qty = value;
+        fc.draft.picked = value;
+        fc.draft.pick = value;
       },
     },
     {
-      key: "more",
+      key: "form",
+      skip: (fc) => sprayItems(fc).length > 0,
       ask: (fc) => ({
-        text: `Dalam campuran: (In the mix)\n${sprayItems(fc).map((x) => `• ${itemText(x, fc.catalog.products)}`).join("\n")}\n\nAda lagi produk? (Any more?)`,
-        options: [
-          { label: "➕ Tambah produk", value: ADD },
-          { label: "✅ Cukup", value: DONE },
-        ],
+        text: lines(
+          "📝 Tekan borang di bawah untuk salin, isi berapa ml / g dan air, kemudian hantar.",
+          "(Tap the form to copy it, fill in the amounts and water, send it back.)",
+        ),
+        form: sprayTemplate(fc),
       }),
-      parse: (t) => (t === ADD || t === DONE ? { value: t } : { error: "Pilih butang. (Pick a button.)" }),
-      after: (fc) => (fc.draft.more === ADD ? { goto: "pick", clear: ["pick", "qty", "more"] } : undefined),
-    },
-    {
-      key: "waterL",
-      ask: (fc) => {
-        const last = lastSpray(fc);
-        const sizes = unique([...(last?.type === "spray" && last.spray.waterL ? [last.spray.waterL] : []), 200, 400]).slice(0, 3);
-        return { text: "💧 Campur dengan air berapa liter? (Water, litres)", options: sizes.map((s) => ({ label: `${s} L`, value: String(s) })) };
+      parse: (t, fc) => {
+        const r = parseSprayForm(t, sprayPool(fc));
+        if (!r) return { error: "Salin borang di atas, isi dan hantar. (Copy the form above, fill it in, send it.)" };
+        return "error" in r ? r : { value: r.form };
       },
-      parse: number(100_000, "200"),
-    },
-    {
-      key: "target",
-      ask: () => ({ text: "🎯 Untuk apa? Tekan atau taip. (Pest / reason)", options: [...TARGETS.map((t) => ({ label: t, value: t })), skipOption] }),
-      parse: (t) => (t === SKIP ? { value: "" } : text(200)(t)),
+      apply: (fc, value) => {
+        const f = value as SprayForm;
+        Object.assign(fc.draft, { items: f.items, waterL: f.waterL, polybags: f.polybags, notes: f.notes, form: true });
+        if (fc.draft.daysAgo === undefined) fc.draft.daysAgo = 0;
+      },
     },
     whenStep,
   ],
   summary: (fc) => {
-    const d = fc.draft as { waterL: number; target?: string };
+    const d = fc.draft as { waterL?: number; polybags?: number; target?: string; notes?: string };
     const safe = safeHarvestOn(dayOf(fc), sprayItems(fc), fc.catalog.products);
     const added = newProducts(fc.draft).map((p) => p.id);
     return lines(
       "🧪 RACUN + FOLIAR — semak dulu: (check first)",
       `📅 ${whenLabel(fc)}`,
       ...sprayItems(fc).map((x) => `• ${itemText(x, fc.catalog.products)}${added.includes(x.productId) ? " 🆕" : ""}`),
-      `💧 ${formatQty(d.waterL, "L")} air`,
+      d.waterL !== undefined && `💧 ${formatQty(d.waterL, "L")} air`,
+      d.polybags !== undefined && `🌱 ${d.polybags.toLocaleString("en-MY")} polybag`,
       d.target && `🎯 ${d.target}`,
-      safe > dayOf(fc) ? `⏳ Boleh tuai selepas: ${formatShort(safe)}` : "⏳ Tiada tempoh menunggu dicatat. (No waiting period recorded.)",
+      d.notes && `📝 ${d.notes}`,
+      safe > dayOf(fc) && `⏳ Boleh tuai selepas: ${formatShort(safe)}`,
     );
   },
   build: (fc) => {
-    const d = fc.draft as { waterL: number; target?: string };
+    const d = fc.draft as { waterL?: number; polybags?: number; target?: string; notes?: string };
     return {
       kind: "activity",
       products: newProducts(fc.draft),
@@ -725,7 +995,14 @@ const spray: Flow = {
         type: "spray",
         occurredAt: occurredAt(fc),
         photos: [],
-        spray: { items: sprayItems(fc), waterL: d.waterL, target: d.target || undefined, safeHarvestOn: safeHarvestOn(dayOf(fc), sprayItems(fc), fc.catalog.products) },
+        notes: d.notes,
+        spray: {
+          items: sprayItems(fc),
+          waterL: d.waterL,
+          polybags: d.polybags,
+          target: d.target || undefined,
+          safeHarvestOn: safeHarvestOn(dayOf(fc), sprayItems(fc), fc.catalog.products),
+        },
       },
     };
   },
@@ -869,10 +1146,10 @@ export function prefill(flow: Flow, fields: Record<string, unknown>, catalog: Ca
       if (qty && qty > 0) found.push({ productId: product.id, quantity: round(qty), unit: product.unit });
     }
     if (made.length) draft.newProducts = made.filter((p) => found.some((x) => x.productId === p.id));
-    if (found.length) {
-      draft.items = found;
-      if (found.length === items.length) draft.more = DONE;
-    }
+    if (found.length) draft.items = found;
+    const water = Number(fields.waterL);
+    if (water > 0 && water <= 100_000) draft.waterL = water;
+    if (typeof fields.target === "string" && fields.target.trim()) draft.target = fields.target.trim().slice(0, 200);
   }
   for (const step of flow.steps) {
     const value = fields[step.key];

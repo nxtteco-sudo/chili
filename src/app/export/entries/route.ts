@@ -2,7 +2,7 @@ import { getMember } from "@/lib/auth";
 import { csvResponse } from "@/lib/csv";
 import { getActivities, getProducts, getReadings, getToday } from "@/lib/data";
 import { dayKey, formatTime } from "@/lib/dates";
-import { itemText } from "@/lib/describe";
+import { itemText, sampleText } from "@/lib/describe";
 import { ENTRY_META } from "@/lib/entry-meta";
 import { PERIOD_LABEL } from "@/lib/labels";
 
@@ -10,8 +10,8 @@ import { PERIOD_LABEL } from "@/lib/labels";
 const HEADER = [
   "Date", "Time", "Record",
   "A (kg)", "Water A (L)", "Baja Tambahan in A", "B (kg)", "Water B (L)", "Baja Tambahan in B",
-  "Drip litres", "Morning / evening", "EC", "pH",
-  "Racun + Foliar mixed", "Water (L)", "Pest / reason", "Safe to harvest from",
+  "Drip litres", "Drip minutes", "Morning / evening", "EC", "pH", "Each polybag",
+  "Racun + Foliar mixed", "Water (L)", "Polybags sprayed", "Pest / reason", "Safe to harvest from",
   "Notes", "Original message",
 ];
 
@@ -26,14 +26,14 @@ export async function GET() {
       const tail = [a.notes, a.rawMessage];
       if (a.type === "stock_ab") {
         const t = a.stockAb;
-        return { at: a.occurredAt, row: [...head, t.aKg, t.waterL, items(t.extras), t.bKg, t.bWaterL, items(t.extrasB), "", "", "", "", "", "", "", "", ...tail] };
+        return { at: a.occurredAt, row: [...head, t.aKg, t.waterL, items(t.extras), t.bKg, t.bWaterL, items(t.extrasB), "", "", "", "", "", "", "", "", "", "", "", ...tail] };
       }
       const s = a.spray;
-      return { at: a.occurredAt, row: [...head, "", "", "", "", "", "", "", "", "", "", items(s.items), s.waterL, s.target, s.safeHarvestOn, ...tail] };
+      return { at: a.occurredAt, row: [...head, "", "", "", "", "", "", "", "", "", "", "", "", items(s.items), s.waterL, s.polybags, s.target, s.safeHarvestOn, ...tail] };
     }),
     ...readings.map((r) => ({
       at: r.occurredAt,
-      row: [dayKey(r.occurredAt), formatTime(r.occurredAt), ENTRY_META[r.kind].label, "", "", "", "", "", "", r.litres, r.period ? PERIOD_LABEL[r.period] : "", r.ec, r.ph, "", "", "", "", "", r.rawMessage],
+      row: [dayKey(r.occurredAt), formatTime(r.occurredAt), ENTRY_META[r.kind].label, "", "", "", "", "", "", r.litres, r.minutes, r.period ? PERIOD_LABEL[r.period] : "", r.ec, r.ph, (r.samples ?? []).map((x, i) => `${i + 1}: ${sampleText(x)}`).join("; "), "", "", "", "", "", r.notes, r.rawMessage],
     })),
   ].sort((a, z) => a.at.localeCompare(z.at));
 

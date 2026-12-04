@@ -9,7 +9,7 @@ import { itemsOf, stockOf } from "@/lib/stock";
 import { convertQty, friendlyQty } from "@/lib/units";
 import type { Product, Purchase } from "@/lib/types";
 import { parseLogMessage } from "@/lib/ai/parse";
-import { FLOWS, looksLikeStockForm, fitsOpenQuestion, giveAnswer, makeCtx, nextQuestion, photoIds, prefill, rows, type Draft, type FlowCtx, type FlowId, type FlowState, type Option } from "./flows";
+import { DONE, FLOWS, looksLikeDripForm, looksLikePolybagForm, looksLikeSprayForm, looksLikeStockForm, fitsOpenQuestion, giveAnswer, makeCtx, nextQuestion, photoIds, prefill, rows, type Draft, type FlowCtx, type FlowId, type FlowState, type Option } from "./flows";
 import { getTelegramUser, loadCatalog, loadProblems, loadStockData, persist, removePhotos, sessionStorage, undo, uploadPhoto, type Save } from "./store";
 
 // The Telegram bot. "hi" shows two buttons: Main Supplies and Records.
@@ -80,10 +80,13 @@ async function ask(ctx: BotContext) {
   else await ctx.reply(FLOWS[s.flow!].summary(fc), { reply_markup: confirmKeyboard });
 }
 
-// A Stock AB form pasted without pressing the button first.
-async function startWithForm(ctx: BotContext, text: string) {
+// A form pasted without pressing the button first. A polybag form says pagi / petang
+// itself (or it's taken from the time now) and has its own number of lines.
+async function startWithForm(ctx: BotContext, flow: FlowId, text: string) {
   await reset(ctx);
-  ctx.session = { flow: "stock_ab", step: 0, draft: {}, values: [] };
+  const draft: Draft =
+    flow === "polybag" ? { period: periodOfTime(makeCtx({}, await loadCatalog()).nowTime), count: 5 } : flow === "spray" ? { pick: [], picked: [] } : {};
+  ctx.session = { flow, step: 0, draft, values: [] };
   nextQuestion(ctx.session as FlowState, await loadCatalog()); // moves to the form question
   await answer(ctx, text);
 }
@@ -163,13 +166,14 @@ async function saveTyped(ctx: BotContext, text: string) {
       kind: entry.type,
       occurredAt: entry.time ? atTime(fc.today, entry.time) : new Date().toISOString(),
       litres: entry.type === "drip" ? entry.litres : undefined,
+      minutes: entry.type === "drip" ? entry.minutes : undefined,
       ec: entry.ec,
       ph: entry.ph,
       period,
       rawMessage: text,
     };
     const token = await persist({ kind: "reading", reading });
-    const values = [reading.litres !== undefined && `💧 ${formatQty(reading.litres, "L")}`, reading.ec !== undefined && `⚡ EC ${reading.ec}`, reading.ph !== undefined && `🧪 pH ${reading.ph}`]
+    const values = [reading.litres !== undefined && `💧 ${formatQty(reading.litres, "L")}`, reading.minutes !== undefined && `⏱️ ${formatQty(reading.minutes, "minit")}`, reading.ec !== undefined && `⚡ EC ${reading.ec}`, reading.ph !== undefined && `🧪 pH ${reading.ph}`]
       .filter(Boolean)
       .join("   ");
     const what = entry.type === "drip" ? "💧 Titisan harian (daily drip)" : `🌱 Polybag ${PERIOD_MALAY[period!].toLowerCase()}`;
@@ -274,8 +278,19 @@ export function createBot(token: string) {
 
   bot.callbackQuery(/^w:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
-    const value = ctx.session.values[Number(ctx.match[1])];
-    if (!ctx.session.flow || value === undefined) return ctx.reply("Butang ni dah tamat. Taip \"hi\" untuk mula semula. (That button has expired.)");
+    const s = ctx.session;
+    const value = s.values[Number(ctx.match[1])];
+    if (!s.flow || value === undefined) return ctx.reply("Butang ni dah tamat. Taip \"hi\" untuk mula semula. (That button has expired.)");
+    // Tick buttons (Racun + Foliar): flip the tick and redraw the same message.
+    if (FLOWS[s.flow].steps[s.step]?.multi && value !== DONE) {
+      const on = (s.draft.picked as string[] | undefined) ?? [];
+      s.draft.picked = on.includes(value) ? on.filter((x) => x !== value) : [...on, value];
+      s.at = Date.now();
+      const q = nextQuestion(s as FlowState, await loadCatalog());
+      if (!q) return;
+      s.values = q.options.map((o) => o.value);
+      return ctx.editMessageText(q.text, { reply_markup: keyboardFor(q.options) });
+    }
     await ctx.editMessageReplyMarkup(); // lock in the answer by removing the buttons
     await answer(ctx, value);
   });
@@ -303,9 +318,18 @@ export function createBot(token: string) {
   bot.on("message:text", async (ctx) => {
     const s = ctx.session;
     const text = ctx.message.text;
-    // A pasted form always starts a fresh Stock AB (unless it answers the form question).
-    const atForm = s.flow === "stock_ab" && !isStale(s) && FLOWS.stock_ab.steps[s.step]?.key === "form";
-    if (!atForm && looksLikeStockForm(text)) return startWithForm(ctx, text);
+    // A pasted form always starts a fresh record (unless it answers the open form question).
+    const form = looksLikeStockForm(text)
+      ? "stock_ab"
+      : looksLikeSprayForm(text)
+        ? "spray"
+        : looksLikePolybagForm(text)
+          ? "polybag"
+          : looksLikeDripForm(text)
+            ? "drip"
+            : undefined;
+    const atForm = form && s.flow === form && !isStale(s) && FLOWS[form].steps[s.step]?.key === "form";
+    if (form && !atForm) return startWithForm(ctx, form, text);
     if (s.flow) {
       // Answers go to the open question. For a typed-sentence flow, anything that
       // doesn't fit (or an old unfinished flow) is a brand-new message instead.

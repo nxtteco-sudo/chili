@@ -13,7 +13,7 @@ export type NewProduct = { name: string; category: Category; unit: string; quant
 
 export type AiEntry =
   | { type: "supply"; products: NewProduct[]; daysAgo: number }
-  | { type: "drip"; litres?: number; ec?: number; ph?: number; time?: string }
+  | { type: "drip"; litres?: number; minutes?: number; ec?: number; ph?: number; time?: string }
   | { type: "polybag"; ec?: number; ph?: number; period?: Period; time?: string }
   | { type: "stock_ab"; fields: Record<string, unknown> }
   | { type: "spray"; items: AiItem[]; fields: Record<string, unknown> };
@@ -24,7 +24,7 @@ const UNIT_ENUM = ["ml", "g", "L", "kg", "set"];
 const SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["type", "products", "items", "daysAgo", "aKg", "bKg", "waterL", "litres", "ec", "ph", "time", "period", "target"],
+  required: ["type", "products", "items", "daysAgo", "aKg", "bKg", "waterL", "litres", "minutes", "ec", "ph", "time", "period", "target"],
   properties: {
     type: { type: "string", enum: ["supply", "stock_ab", "drip", "polybag", "spray", "unknown"] },
     products: {
@@ -61,6 +61,7 @@ const SCHEMA = {
     bKg: nullable("number"),
     waterL: nullable("number"),
     litres: nullable("number"),
+    minutes: nullable("number"),
     ec: nullable("number"),
     ph: nullable("number"),
     time: nullable("string"),
@@ -74,14 +75,14 @@ const instructions = (products: string[], today: string) => `You read short farm
 The farm: chili in polybags, fed by drip. His system:
 - Main Supplies = things he bought, in 4 categories: racun (Racun Serangga: insecticide, fungicide, miticide), foliar (leaf feed / baja daun, sprayed with the racun), baja_tambahan (extra fertilizer he mixes into Baja A), baja_ab (Baja AB, bought in sets; 1 set = A 14 kg + B 14 kg).
 - Stock AB = he mixes Baja A and Baja B, each in its own tank of water (usually 140 L). This is concentrated stock, not drip water.
-- Daily drip = how many litres went to the plants through the drip, the time, and the EC / pH of that water.
+- Daily drip = how many litres went to the plants through the drip, how many minutes it ran, the time, and the EC / pH of that water.
 - Polybag = EC / pH measured at the polybag, in the morning or the evening.
 - Racun + Foliar = he mixes one or more racun / foliar products with water and sprays.
 
 Decide the type:
 - "supply": he lists what he bought / received / wants added (beli, stock, tambah produk), without using it. One item in "products" per product.
 - "stock_ab": he mixed A and B stock (baja A, baja B, tangki stok, kg of A / B). Fill aKg, bKg (kilograms), waterL (litres per tank) when written.
-- "drip": a drip reading: litres to the plants and/or EC / pH of the drip water, often with a clock time (e.g. "10AM AB Baja EC 1.8 PH 6.0", "drip 500L EC 2.1"). A message that only gives EC / pH with no word about polybag is "drip".
+- "drip": a drip reading: litres to the plants, minutes it ran and/or EC / pH of the drip water, often with a clock time (e.g. "10AM AB Baja EC 1.8 PH 6.0", "drip 500L EC 2.1"). A message that only gives EC / pH with no word about polybag is "drip".
 - "polybag": EC / pH measured at the polybag (polybag, pagi / petang reading at the bag). period: "morning" (pagi) or "evening" (petang) if said.
 - "spray": he sprayed racun and/or foliar (sembur, spray, racun, baja daun). One item in "items" per product with its amount, and waterL = total water mixed.
 - "unknown": anything else.
@@ -139,8 +140,8 @@ function toEntry(p: Record<string, unknown>): AiEntry | null {
     return products.length ? { type: "supply", products, daysAgo } : null;
   }
   if (p.type === "drip") {
-    const e = { litres: num(p.litres, 1_000_000), ec: num(p.ec, 20), ph: num(p.ph, 14), time: clock(p.time) };
-    return e.litres === undefined && e.ec === undefined && e.ph === undefined ? null : { type: "drip", ...e };
+    const e = { litres: num(p.litres, 1_000_000), minutes: num(p.minutes, 1440) || undefined, ec: num(p.ec, 20), ph: num(p.ph, 14), time: clock(p.time) };
+    return e.litres === undefined && e.minutes === undefined && e.ec === undefined && e.ph === undefined ? null : { type: "drip", ...e };
   }
   if (p.type === "polybag") {
     const e = { ec: num(p.ec, 20), ph: num(p.ph, 14), time: clock(p.time), period: (p.period ?? undefined) as Period | undefined };

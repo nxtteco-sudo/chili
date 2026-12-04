@@ -22,12 +22,12 @@ import {
   saveReadingRow,
   type Store,
 } from "@/lib/db";
-import { safeHarvestOn } from "@/lib/describe";
+import { average, safeHarvestOn } from "@/lib/describe";
 import { Fields, type FormState } from "@/lib/form-fields";
-import { CATEGORIES, UNITS } from "@/lib/labels";
+import { CATEGORIES, MAX_BAGS, UNITS } from "@/lib/labels";
 import { itemsOf } from "@/lib/stock";
 import { convertQty } from "@/lib/units";
-import type { Activity, Category, Item, Photo, Problem, Product, Reading } from "@/lib/types";
+import type { Activity, Category, Item, Photo, Problem, Product, Reading, Sample } from "@/lib/types";
 
 // Server actions can be called directly with a POST, so every one starts with
 // requireMember(); Row Level Security in Supabase is the second line of defence.
@@ -105,8 +105,9 @@ export async function saveActivity(_prev: FormState, fd: FormData): Promise<Form
     if (f.ok && items.length === 0) f.errors.item = "Add at least one racun or foliar";
     const waterL = f.num("waterL", "Water", { positive: true, max: 100_000 });
     const target = f.str("target", "Pest / reason", { max: 200 });
+    const polybags = f.num("polybags", "Total poly bags", { positive: true, int: true, max: 1_000_000 });
     if (!f.ok) return f.state();
-    activity = { ...base, type, spray: { items, waterL, target, safeHarvestOn: safeHarvestOn(date!, items, store.products) } };
+    activity = { ...base, type, spray: { items, waterL, target, polybags, safeHarvestOn: safeHarvestOn(date!, items, store.products) } };
   } else if (type === "stock_ab") {
     const productId = f.str("abProductId", "Baja AB");
     if (productId && !store.products.some((p) => p.id === productId && p.category === "baja_ab")) f.errors.abProductId = "Choose a Baja AB from the list";
@@ -145,16 +146,33 @@ export async function saveReading(_prev: FormState, fd: FormData): Promise<FormS
   const date = f.date("date", "Date");
   const time = f.time("time", "Time");
   const litres = kind === "drip" ? f.num("litres", "Litres", { positive: true, max: 1_000_000 }) : undefined;
+  const minutes = kind === "drip" ? f.num("minutes", "Minutes", { positive: true, max: 1440 }) : undefined;
+  const notes = f.str("notes", "Remark", { max: 1000 });
   const period = kind === "polybag" ? f.oneOf("period", "Morning or evening", ["morning", "evening"] as const) : undefined;
-  const ec = f.num("ec", "EC", { max: 20 });
-  const ph = f.num("ph", "pH", { max: 14 });
-  if (f.ok && ec === undefined && ph === undefined && litres === undefined)
-    f.errors.reading = kind === "drip" ? "Enter the litres, EC or pH." : "Enter the EC, the pH, or both.";
+  // Polybag: one EC + pH per polybag; ec / ph saved are their average.
+  let samples: Sample[] | undefined;
+  let ec: number | undefined;
+  let ph: number | undefined;
+  if (kind === "polybag") {
+    const bags = Math.min(MAX_BAGS, Math.max(1, Number(f.str("bags", "Polybags")) || 1));
+    samples = [];
+    for (let i = 1; i <= bags; i++) {
+      const s = { ec: f.num(`ec${i}`, `Polybag ${i} EC`, { max: 20 }), ph: f.num(`ph${i}`, `Polybag ${i} pH`, { max: 14 }) };
+      if (s.ec !== undefined || s.ph !== undefined) samples.push(s);
+    }
+    ec = average(samples.map((s) => s.ec));
+    ph = average(samples.map((s) => s.ph));
+  } else {
+    ec = f.num("ec", "EC", { max: 20 });
+    ph = f.num("ph", "pH", { max: 14 });
+  }
+  if (f.ok && ec === undefined && ph === undefined && litres === undefined && minutes === undefined)
+    f.errors.reading = kind === "drip" ? "Enter the litres, minutes, EC or pH." : "Enter the EC or pH of at least one polybag.";
   const store = await readStore();
   const existing = id ? store.readings.find((r) => r.id === id) : undefined;
   if (id && !existing) return { error: "This reading no longer exists." };
   if (!f.ok) return f.state();
-  const reading: Reading = { id: existing?.id ?? randomUUID(), kind: kind!, occurredAt: atTime(date!, time!), litres, period, ec, ph, rawMessage: existing?.rawMessage };
+  const reading: Reading = { id: existing?.id ?? randomUUID(), kind: kind!, occurredAt: atTime(date!, time!), litres, minutes, period, ec, ph, samples, notes: notes || undefined, rawMessage: existing?.rawMessage };
   await saveReadingRow(reading);
   done(`/timeline?type=${kind}`);
 }

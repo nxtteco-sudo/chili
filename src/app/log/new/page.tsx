@@ -23,7 +23,7 @@ async function NewEntry({ searchParams }: { searchParams: PageProps<"/log/new">[
   const sp = await searchParams;
   const type = oneOf(param(sp, "type"), ["spray", "stock_ab"] as const) ?? "spray";
   const productId = param(sp, "product");
-  const [today, products, lastStock] = await Promise.all([getToday(), getProducts(), getActivities({ type: "stock_ab" })]);
+  const [today, products, lastStock, lastSpray] = await Promise.all([getToday(), getProducts(), getActivities({ type: "stock_ab" }), getActivities({ type: "spray" })]);
   const meta = ENTRY_META[type];
   return (
     <>
@@ -35,6 +35,7 @@ async function NewEntry({ searchParams }: { searchParams: PageProps<"/log/new">[
         products={products}
         defaults={{ date: today, time: nowTime(), productId }}
         lastStockAb={lastStock[0]?.type === "stock_ab" ? lastStock[0].stockAb : undefined}
+        lastPolybags={lastSpray[0]?.type === "spray" ? lastSpray[0].spray.polybags : undefined}
         cancelHref="/log"
       />
     </>

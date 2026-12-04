@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { saveActivity } from "@/app/actions";
-import { STOCK_TANK_L } from "@/lib/labels";
+import { STOCK_TANK_L, TOTAL_POLYBAGS } from "@/lib/labels";
 import type { Activity, ActivityType, Item, Product, StockAbDetails } from "@/lib/types";
 import { FormError, FormField, Input, Section, Select, SubmitButton, Textarea, useFormAction } from "./form-ui";
 import { PhotoPicker } from "./photo-picker";
@@ -20,6 +20,7 @@ export function ActivityForm({
   products,
   defaults,
   lastStockAb,
+  lastPolybags,
   cancelHref,
 }: {
   type: ActivityType;
@@ -27,6 +28,7 @@ export function ActivityForm({
   products: Product[];
   defaults: { date: string; time: string; productId?: string };
   lastStockAb?: StockAbDetails;
+  lastPolybags?: number;
   cancelHref: string;
 }) {
   const { state, onSubmit, onInput, err, pending } = useFormAction(saveActivity);
@@ -64,6 +66,14 @@ export function ActivityForm({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <FormField label="Water (litres)" hint="All the water it was mixed with" error={err("waterL")}>
               <Input name="waterL" inputMode="decimal" defaultValue={activity?.type === "spray" ? activity.spray.waterL : undefined} placeholder="e.g. 200" error={err("waterL")} />
+            </FormField>
+            <FormField label="Total poly bags" hint="How many were sprayed" error={err("polybags")}>
+              <Input
+                name="polybags"
+                inputMode="numeric"
+                defaultValue={activity?.type === "spray" ? activity.spray.polybags : (lastPolybags ?? TOTAL_POLYBAGS)}
+                error={err("polybags")}
+              />
             </FormField>
             <FormField label="Pest / reason" hint="Optional" error={err("target")}>
               <Input name="target" list="targets" defaultValue={activity?.type === "spray" ? activity.spray.target : undefined} error={err("target")} />
