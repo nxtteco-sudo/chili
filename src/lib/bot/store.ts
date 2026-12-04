@@ -45,7 +45,7 @@ export async function loadCatalog(): Promise<Catalog> {
   const sb = createAdminClient();
   const [products, activities, readings] = await Promise.all([
     sb.from("products").select("*").order("name"),
-    sb.from("activities").select("*").order("occurred_at", { ascending: false }).limit(200),
+    sb.from("activities").select("*").order("occurred_at", { ascending: false }).order("created_at", { ascending: false }).limit(200),
     sb.from("drip_readings").select("*").order("occurred_at", { ascending: false }).limit(50),
   ]);
   for (const r of [products, activities, readings]) fail("Loading farm data", r.error);

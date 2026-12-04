@@ -21,7 +21,7 @@ export function abProductOf(a: Extract<Activity, { type: "stock_ab" }>, products
 
 // Every product an activity used (racun / foliar in a spray, Baja Tambahan in Stock AB).
 export function itemsOf(a: Activity): Item[] {
-  return a.type === "spray" ? a.spray.items : a.stockAb.extras;
+  return a.type === "spray" ? a.spray.items : [...a.stockAb.extras, ...a.stockAb.extrasB];
 }
 
 // Stock left = everything bought minus everything used in records.

@@ -9,7 +9,7 @@ import { PERIOD_LABEL } from "@/lib/labels";
 // Every record in one sheet, oldest first. Columns that don't apply are left empty.
 const HEADER = [
   "Date", "Time", "Record",
-  "A (kg)", "B (kg)", "Water per tank (L)", "Baja Tambahan in A",
+  "A (kg)", "Water A (L)", "Baja Tambahan in A", "B (kg)", "Water B (L)", "Baja Tambahan in B",
   "Drip litres", "Morning / evening", "EC", "pH",
   "Racun + Foliar mixed", "Water (L)", "Pest / reason", "Safe to harvest from",
   "Notes", "Original message",
@@ -26,14 +26,14 @@ export async function GET() {
       const tail = [a.notes, a.rawMessage];
       if (a.type === "stock_ab") {
         const t = a.stockAb;
-        return { at: a.occurredAt, row: [...head, t.aKg, t.bKg, t.waterL, items(t.extras), "", "", "", "", "", "", "", "", ...tail] };
+        return { at: a.occurredAt, row: [...head, t.aKg, t.waterL, items(t.extras), t.bKg, t.bWaterL, items(t.extrasB), "", "", "", "", "", "", "", "", ...tail] };
       }
       const s = a.spray;
-      return { at: a.occurredAt, row: [...head, "", "", "", "", "", "", "", "", items(s.items), s.waterL, s.target, s.safeHarvestOn, ...tail] };
+      return { at: a.occurredAt, row: [...head, "", "", "", "", "", "", "", "", "", "", items(s.items), s.waterL, s.target, s.safeHarvestOn, ...tail] };
     }),
     ...readings.map((r) => ({
       at: r.occurredAt,
-      row: [dayKey(r.occurredAt), formatTime(r.occurredAt), ENTRY_META[r.kind].label, "", "", "", "", r.litres, r.period ? PERIOD_LABEL[r.period] : "", r.ec, r.ph, "", "", "", "", "", r.rawMessage],
+      row: [dayKey(r.occurredAt), formatTime(r.occurredAt), ENTRY_META[r.kind].label, "", "", "", "", "", "", r.litres, r.period ? PERIOD_LABEL[r.period] : "", r.ec, r.ph, "", "", "", "", "", r.rawMessage],
     })),
   ].sort((a, z) => a.at.localeCompare(z.at));
 

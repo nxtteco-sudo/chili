@@ -9,7 +9,7 @@ export const metadata: Metadata = { title: "Add entry" };
 
 // Same two groups as the Telegram bot: Main Supplies, then the 5 Records.
 const RECORDS: { type: RecordKind; href: string; note: string }[] = [
-  { type: "stock_ab", href: "/log/new?type=stock_ab", note: "A and B each mixed in a 140 L tank, + Baja Tambahan in A" },
+  { type: "stock_ab", href: "/log/new?type=stock_ab", note: "A and B each mixed in a 140 L tank, + any Baja Tambahan in A or B" },
   { type: "drip", href: "/log/reading?kind=drip", note: "Litres, time, EC and pH of the water to the plants" },
   { type: "polybag", href: "/log/reading?kind=polybag", note: "EC and pH at the polybag, morning or evening" },
   { type: "spray", href: "/log/new?type=spray", note: "Racun and foliar mixed with water and sprayed" },

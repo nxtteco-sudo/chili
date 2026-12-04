@@ -57,8 +57,10 @@ export type StockAbDetails = {
   productId?: string; // the Baja AB product the kg come out of
   aKg: number;
   bKg: number;
-  waterL: number; // per tank
+  waterL: number; // water in tank A
+  bWaterL: number; // water in tank B (older records: same as A)
   extras: Item[]; // Baja Tambahan mixed into A
+  extrasB: Item[]; // Baja Tambahan mixed into B
 };
 
 export type ActivityType = "spray" | "stock_ab";

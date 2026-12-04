@@ -5,11 +5,11 @@ import { addDays, atTime } from "@/lib/dates";
 import { formatQty } from "@/lib/format";
 import { AB_SET_KG, CATEGORIES, CATEGORY_LABEL, PERIOD_MALAY, periodOfTime } from "@/lib/labels";
 import { similarProblems } from "@/lib/problems";
-import { stockOf } from "@/lib/stock";
+import { itemsOf, stockOf } from "@/lib/stock";
 import { convertQty, friendlyQty } from "@/lib/units";
 import type { Product, Purchase } from "@/lib/types";
 import { parseLogMessage } from "@/lib/ai/parse";
-import { FLOWS, fitsOpenQuestion, giveAnswer, makeCtx, nextQuestion, photoIds, prefill, rows, type Draft, type FlowCtx, type FlowId, type FlowState, type Option } from "./flows";
+import { FLOWS, looksLikeStockForm, fitsOpenQuestion, giveAnswer, makeCtx, nextQuestion, photoIds, prefill, rows, type Draft, type FlowCtx, type FlowId, type FlowState, type Option } from "./flows";
 import { getTelegramUser, loadCatalog, loadProblems, loadStockData, persist, removePhotos, sessionStorage, undo, uploadPhoto, type Save } from "./store";
 
 // The Telegram bot. "hi" shows two buttons: Main Supplies and Records.
@@ -55,6 +55,8 @@ async function reset(ctx: BotContext, { keepPhotos = false } = {}) {
   ctx.session = { step: 0, draft: {}, values: [] };
 }
 
+const escapeHtml = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 const isStale = (s: Session) => Date.now() - (s.at ?? 0) > FLOW_TTL_MS;
 
 // Shows the next unanswered question, or the summary once everything is filled in.
@@ -65,7 +67,10 @@ async function ask(ctx: BotContext) {
   const q = nextQuestion(s as FlowState, catalog);
   if (q) {
     s.values = q.options.map((o) => o.value);
-    await ctx.reply(q.text, { reply_markup: q.options.length ? keyboardFor(q.options) : undefined });
+    const reply_markup = q.options.length ? keyboardFor(q.options) : undefined;
+    // A form goes in a code block: one tap copies it.
+    if (q.form) await ctx.reply(`${escapeHtml(q.text)}\n\n<pre>${escapeHtml(q.form)}</pre>`, { parse_mode: "HTML", reply_markup });
+    else await ctx.reply(q.text, { reply_markup });
     return;
   }
   s.values = [];
@@ -73,6 +78,14 @@ async function ask(ctx: BotContext) {
   // A typed sentence is saved straight away; the Padam button is the safety net.
   if (s.raw) await save(ctx, fc, true);
   else await ctx.reply(FLOWS[s.flow!].summary(fc), { reply_markup: confirmKeyboard });
+}
+
+// A Stock AB form pasted without pressing the button first.
+async function startWithForm(ctx: BotContext, text: string) {
+  await reset(ctx);
+  ctx.session = { flow: "stock_ab", step: 0, draft: {}, values: [] };
+  nextQuestion(ctx.session as FlowState, await loadCatalog()); // moves to the form question
+  await answer(ctx, text);
 }
 
 async function start(ctx: BotContext, id: FlowId, draft: Draft = {}) {
@@ -108,7 +121,7 @@ function touched(result: Save): string[] {
   if (result.kind === "supply") return result.purchases.map((p) => p.productId);
   if (result.kind !== "activity") return [];
   const a = result.activity;
-  return a.type === "spray" ? a.spray.items.map((x) => x.productId) : [...(a.stockAb.productId ? [a.stockAb.productId] : []), ...a.stockAb.extras.map((x) => x.productId)];
+  return a.type === "spray" ? a.spray.items.map((x) => x.productId) : [...(a.stockAb.productId ? [a.stockAb.productId] : []), ...itemsOf(a).map((x) => x.productId)];
 }
 
 async function save(ctx: BotContext, fc: FlowCtx, typed: boolean) {
@@ -290,6 +303,9 @@ export function createBot(token: string) {
   bot.on("message:text", async (ctx) => {
     const s = ctx.session;
     const text = ctx.message.text;
+    // A pasted form always starts a fresh Stock AB (unless it answers the form question).
+    const atForm = s.flow === "stock_ab" && !isStale(s) && FLOWS.stock_ab.steps[s.step]?.key === "form";
+    if (!atForm && looksLikeStockForm(text)) return startWithForm(ctx, text);
     if (s.flow) {
       // Answers go to the open question. For a typed-sentence flow, anything that
       // doesn't fit (or an old unfinished flow) is a brand-new message instead.

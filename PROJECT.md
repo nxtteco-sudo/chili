@@ -109,7 +109,7 @@ Bot:  🌶️ Kebun Cili — nak catat apa?
 
 **📋 Records** (his 5 jobs):
 
-1. **🪣 Stock AB**: A and B are each mixed in their own tank of water (usually 140 L). Sometimes a Baja Tambahan goes into A. This is the concentrated stock, not the drip water. The kg of A and B come out of the Baja AB stock.
+1. **🪣 Stock AB**: A and B are each mixed in their own tank of water (usually 140 L). Sometimes a Baja Tambahan goes into A or B. This is the concentrated stock, not the drip water. The kg of A and B come out of the Baja AB stock. In the bot this is one form, not one question at a time: the button sends a copyable block filled in with the last mix (`A: 14 kg + 140 L`, `A tambahan: …`, `B: …`, `B tambahan: …`). Dad copies it, changes what's different and sends it back; the bot asks only about lines that are missing, Baja Tambahan names not yet in Main Supplies (add / pick / remove) and Baja Tambahan without an amount. Pasting the form without pressing the button works too.
 2. **💧 Daily drip**: litres to the plants, the time, EC and pH.
 3. **🌱 Polybag**: EC and pH at the polybag, morning (pagi) or evening (petang).
 4. **🧪 Racun + Foliar**: one or more products mixed with water and sprayed. Shows the safe-to-harvest date from the longest racun waiting period.
@@ -145,7 +145,7 @@ How the farm works: chili grows in **polybags on drip**. **No money (RM)** anywh
 |---|---|---|
 | Main Supplies purchase | `purchases` | product, amount (in the product's unit; Baja AB in sets), day |
 | Product | `products` | name, category (`racun` / `foliar` / `baja_tambahan` / `baja_ab`), unit, active ingredient + waiting period (racun), notes |
-| Stock AB | `activities`, type `stock_ab` | Baja AB product, A kg, B kg, water per tank (L), Baja Tambahan in A (product + amount) |
+| Stock AB | `activities`, type `stock_ab` | Baja AB product, A kg + water A (L) + Baja Tambahan in A, B kg + water B (L) + Baja Tambahan in B (product + amount) |
 | Daily drip | `drip_readings`, kind `drip` | time, litres, EC, pH |
 | Polybag | `drip_readings`, kind `polybag` | time, morning / evening, EC, pH |
 | Racun + Foliar | `activities`, type `spray` | products + amounts, water (L), pest / reason, safe-to-harvest date |

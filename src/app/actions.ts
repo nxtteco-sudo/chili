@@ -112,10 +112,12 @@ export async function saveActivity(_prev: FormState, fd: FormData): Promise<Form
     if (productId && !store.products.some((p) => p.id === productId && p.category === "baja_ab")) f.errors.abProductId = "Choose a Baja AB from the list";
     const aKg = f.num("aKg", "A", { required: true, positive: true, max: 1000 });
     const bKg = f.num("bKg", "B", { required: true, positive: true, max: 1000 });
-    const waterL = f.num("waterL", "Water per tank", { required: true, positive: true, max: 100_000 });
+    const waterL = f.num("waterL", "Water in A", { required: true, positive: true, max: 100_000 });
+    const bWaterL = f.num("bWaterL", "Water in B", { required: true, positive: true, max: 100_000 });
     const extras = parseItems(f, fd, store, ["baja_tambahan"], "extra", "Baja Tambahan");
+    const extrasB = parseItems(f, fd, store, ["baja_tambahan"], "extraB", "Baja Tambahan");
     if (!f.ok) return f.state();
-    activity = { ...base, type, stockAb: { productId: productId || undefined, aKg: aKg!, bKg: bKg!, waterL: waterL!, extras } };
+    activity = { ...base, type, stockAb: { productId: productId || undefined, aKg: aKg!, bKg: bKg!, waterL: waterL!, bWaterL: bWaterL!, extras, extrasB } };
   }
   if (!f.ok || !activity) return f.state();
 

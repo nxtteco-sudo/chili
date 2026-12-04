@@ -103,7 +103,9 @@ export function toActivity(r: Row): Activity {
         aKg: Number(d.aKg),
         bKg: Number(d.bKg),
         waterL: Number(d.waterL),
+        bWaterL: optNum(d.bWaterL) ?? Number(d.waterL),
         extras: (d.extras as Item[]) ?? [],
+        extrasB: (d.extrasB as Item[]) ?? [],
       },
     };
   return {

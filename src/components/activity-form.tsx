@@ -118,29 +118,35 @@ function StockAbFields({ details, last, products, err }: { details?: StockAbDeta
       ) : (
         ab[0] && <input type="hidden" name="abProductId" value={ab[0].id} />
       )}
-      <div className="grid grid-cols-3 gap-3">
-        <FormField label="A (kg)" error={err("aKg")}>
-          <Input name="aKg" inputMode="decimal" defaultValue={start?.aKg} error={err("aKg")} />
-        </FormField>
-        <FormField label="B (kg)" error={err("bKg")}>
-          <Input name="bKg" inputMode="decimal" defaultValue={start?.bKg} error={err("bKg")} />
-        </FormField>
-        <FormField label="Water each tank (L)" error={err("waterL")}>
-          <Input name="waterL" inputMode="decimal" defaultValue={start?.waterL ?? STOCK_TANK_L} error={err("waterL")} />
-        </FormField>
-      </div>
-      <div>
-        <p className="mb-1.5 text-sm font-medium text-ink-2">Baja Tambahan mixed into A</p>
-        <ItemRows
-          field="extra"
-          label="Baja Tambahan"
-          products={products.filter((p) => p.category === "baja_tambahan")}
-          initial={details?.extras ?? []}
-          minRows={0}
-          err={err}
-          addLabel="Add Baja Tambahan"
-        />
-      </div>
+      {(["A", "B"] as const).map((tank) => {
+        const kg = tank === "A" ? "aKg" : "bKg";
+        const water = tank === "A" ? "waterL" : "bWaterL";
+        return (
+          <div key={tank} className="space-y-3 rounded-xl border border-line p-3">
+            <p className="text-[15px] font-semibold">Tank {tank}</p>
+            <div className="grid grid-cols-2 gap-3">
+              <FormField label={`${tank} (kg)`} error={err(kg)}>
+                <Input name={kg} inputMode="decimal" defaultValue={start?.[kg]} error={err(kg)} />
+              </FormField>
+              <FormField label="Water (L)" error={err(water)}>
+                <Input name={water} inputMode="decimal" defaultValue={start?.[water] ?? STOCK_TANK_L} error={err(water)} />
+              </FormField>
+            </div>
+            <div>
+              <p className="mb-1.5 text-sm font-medium text-ink-2">Baja Tambahan in {tank}</p>
+              <ItemRows
+                field={tank === "A" ? "extra" : "extraB"}
+                label={`Baja Tambahan in ${tank}`}
+                products={products.filter((p) => p.category === "baja_tambahan")}
+                initial={(tank === "A" ? start?.extras : start?.extrasB) ?? []}
+                minRows={0}
+                err={err}
+                addLabel="Add Baja Tambahan"
+              />
+            </div>
+          </div>
+        );
+      })}
     </Section>
   );
 }

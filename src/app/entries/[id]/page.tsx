@@ -119,9 +119,12 @@ function Details({ activity, products, today }: { activity: Activity; products: 
   const ab = products.find((p) => p.id === t.productId);
   return (
     <>
-      <Field label="A">{formatQty(t.aKg, "kg")}</Field>
-      <Field label="B">{formatQty(t.bKg, "kg")}</Field>
-      <Field label="Water each tank">{formatQty(t.waterL, "L")}</Field>
+      <Field label="Tank A">
+        {formatQty(t.aKg, "kg")} + {formatQty(t.waterL, "L")} water
+      </Field>
+      <Field label="Tank B">
+        {formatQty(t.bKg, "kg")} + {formatQty(t.bWaterL, "L")} water
+      </Field>
       <Field label="From stock">
         {ab ? (
           <Link href={`/supplies/${ab.id}`} className="text-accent hover:underline">
@@ -132,6 +135,11 @@ function Details({ activity, products, today }: { activity: Activity; products: 
       <div className="col-span-2">
         <Field label="Baja Tambahan in A">
           <Items items={t.extras} products={products} />
+        </Field>
+      </div>
+      <div className="col-span-2">
+        <Field label="Baja Tambahan in B">
+          <Items items={t.extrasB} products={products} />
         </Field>
       </div>
     </>

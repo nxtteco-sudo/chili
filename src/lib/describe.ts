@@ -23,7 +23,11 @@ export function describeActivity(a: Activity, products: Product[]) {
   const t = a.stockAb;
   return {
     title: `Stock AB: A ${formatQty(t.aKg, "kg")} + B ${formatQty(t.bKg, "kg")}`,
-    detail: [`${formatQty(t.waterL, "L")} each tank`, t.extras.length > 0 && `A + ${t.extras.map((x) => itemText(x, products)).join(", ")}`]
+    detail: [
+      t.waterL === t.bWaterL ? `${formatQty(t.waterL, "L")} each tank` : `A ${formatQty(t.waterL, "L")} · B ${formatQty(t.bWaterL, "L")} water`,
+      t.extras.length > 0 && `A + ${t.extras.map((x) => itemText(x, products)).join(", ")}`,
+      t.extrasB.length > 0 && `B + ${t.extrasB.map((x) => itemText(x, products)).join(", ")}`,
+    ]
       .filter(Boolean)
       .join(" · "),
   };

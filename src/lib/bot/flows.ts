@@ -28,7 +28,8 @@ export type Step = {
   skip?: (fc: FlowCtx) => boolean;
   // Answered without asking (e.g. there is only one Baja AB product).
   auto?: (fc: FlowCtx) => { value: unknown } | undefined;
-  ask: (fc: FlowCtx) => { text: string; options?: Option[] };
+  // form: a block to copy, fill in and send back (Stock AB).
+  ask: (fc: FlowCtx) => { text: string; options?: Option[]; form?: string };
   // Turns a tapped button's value or typed text into the answer. Must not change the draft.
   parse?: (text: string, fc: FlowCtx) => Parsed;
   // Stores the answer (default: draft[key] = value).
@@ -250,10 +251,129 @@ const supply: Flow = {
 };
 
 // ── 🪣 Stock AB ─────────────────────────────────────────────────────────────
+// The bot sends a filled-in form (last mix's numbers). He copies it, changes
+// what's different and sends it back. Anything missing is then asked one by one.
 
-const lastStock = (fc: FlowCtx) => fc.catalog.activities.find((a) => a.type === "stock_ab");
-const extras = (fc: FlowCtx) => (fc.draft.extras as Item[] | undefined) ?? [];
+type Tank = "A" | "B";
+// A Baja Tambahan line as typed, until it is matched to a product and has an amount.
+type Extra = { tank: Tank; name: string; productId?: string; qty?: number; typedQty?: number; typedUnit?: string };
+export type StockForm = { aKg?: number; aWaterL?: number; bKg?: number; bWaterL?: number; extras: Extra[]; daysAgo?: number; header: boolean; tanks: Tank[] };
+
+const lastStock = (fc: FlowCtx) => {
+  const a = fc.catalog.activities.find((a) => a.type === "stock_ab");
+  return a?.type === "stock_ab" ? a.stockAb : undefined;
+};
 const tambahan = (fc: FlowCtx) => fc.catalog.products.filter((p) => p.category === "baja_tambahan");
+const pending = (fc: FlowCtx) => (fc.draft.pending as Extra[] | undefined) ?? [];
+const NONE = /^(tiada|tak ada|takde|tak|none|no|nil|-+|x|0)$/i;
+const DROP = "__drop";
+
+const num = (s: string) => Number(s.replace(",", "."));
+
+// "14kg + 140 litres", "14 kg 140L", "14" → kg and water.
+function tankValues(v: string) {
+  const kg = v.match(/(\d+(?:[.,]\d+)?)\s*(?:kg|kilo)/i);
+  const water = v.match(/(\d+(?:[.,]\d+)?)\s*(?:l|ltr|liter|litre|liters|litres)\b/i);
+  const bare = v.replace(kg?.[0] ?? "", "").replace(water?.[0] ?? "", "").match(/\d+(?:[.,]\d+)?/);
+  const kgN = kg ? num(kg[1]) : bare ? num(bare[0]) : undefined;
+  const waterN = water ? num(water[1]) : undefined;
+  return {
+    kg: kgN !== undefined && kgN > 0 && kgN <= 1000 ? kgN : undefined,
+    water: waterN !== undefined && waterN > 0 && waterN <= 100_000 ? waterN : undefined,
+  };
+}
+
+// "Calcium 2 kg, Magnesium 500g" → names with typed amounts.
+function extraItems(v: string, tank: Tank): Extra[] {
+  if (NONE.test(v.trim())) return [];
+  return v
+    .split(/[,;+]|\s+dan\s+/i)
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((piece) => {
+      const m = piece.match(/^(.*?\D)\s*(\d+(?:[.,]\d+)?)\s*([a-zA-Z]*)\.?$/);
+      const a = m ? parseAmount(`${m[2]} ${m[3]}`) : undefined;
+      return a && m![1].trim() ? { tank, name: m![1].trim(), typedQty: a.qty, typedUnit: a.unit } : { tank, name: piece };
+    })
+    .filter((x) => !NONE.test(x.name));
+}
+
+// Reads the form. Undefined when the text isn't a Stock AB form at all.
+export function parseStockForm(text: string): StockForm | undefined {
+  const form: StockForm = { extras: [], header: false, tanks: [] };
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+    if (!line) continue;
+    if (/^sto(c)?k\s*ab\b/i.test(line)) {
+      form.header = true;
+      continue;
+    }
+    const extra = line.match(/^(?:baja\s*)?(?:(a|b)\s*tambahan|tambahan(?:\s*(a|b))?)\b\s*[:=\-]?\s*(.*)$/i);
+    if (extra) {
+      const tank = (extra[1] ?? extra[2] ?? "A").toUpperCase() as Tank;
+      form.extras.push(...extraItems(extra[3], tank));
+      continue;
+    }
+    const main = line.match(/^(?:baja\s*|tangki\s*|tank\s*)?(a|b)\s*[:=\-]\s*(.*)$/i);
+    if (main) {
+      const tank = main[1].toUpperCase() as Tank;
+      const { kg, water } = tankValues(main[2]);
+      form.tanks.push(tank);
+      if (tank === "A") [form.aKg, form.aWaterL] = [kg, water];
+      else [form.bKg, form.bWaterL] = [kg, water];
+      continue;
+    }
+    const when = line.match(/^(?:bila|tarikh)\s*[:=\-]?\s*(.*)$/i);
+    if (when) {
+      const parsed = whenStep.parse!(when[1], undefined as never);
+      if ("value" in parsed) form.daysAgo = parsed.value as number;
+    }
+  }
+  return form.tanks.length ? form : undefined;
+}
+
+// A pasted form (without pressing the button first) is recognised by its header or both tank lines.
+export const looksLikeStockForm = (text: string) => {
+  const f = parseStockForm(text);
+  return Boolean(f && (f.header || (f.tanks.includes("A") && f.tanks.includes("B"))));
+};
+
+const itemLine = (fc: FlowCtx, items: Item[]) => (items.length ? items.map((x) => itemText(x, fc.catalog.products)).join(", ") : "tiada");
+
+function formTemplate(fc: FlowCtx) {
+  const last = lastStock(fc);
+  const aKg = last?.aKg ?? AB_SET_KG;
+  const bKg = last?.bKg ?? AB_SET_KG;
+  const aW = last?.waterL ?? STOCK_TANK_L;
+  const bW = last?.bWaterL ?? STOCK_TANK_L;
+  return lines(
+    "Stock AB",
+    `A: ${formatQty(aKg, "kg")} + ${formatQty(aW, "L")}`,
+    `A tambahan: ${itemLine(fc, last?.extras ?? [])}`,
+    `B: ${formatQty(bKg, "kg")} + ${formatQty(bW, "L")}`,
+    `B tambahan: ${itemLine(fc, last?.extrasB ?? [])}`,
+  );
+}
+
+// Matches the typed names to Main Supplies and turns amounts into each product's unit.
+function resolve(fc: FlowCtx, x: Extra): Extra {
+  const out = { ...x };
+  if (!out.productId) {
+    const found = matchProduct(x.name, tambahan(fc));
+    if (found && "product" in found) out.productId = found.product.id;
+  }
+  const p = productById(fc, out.productId);
+  if (p && out.qty === undefined && out.typedQty !== undefined) {
+    const q = out.typedUnit ? convertQty(out.typedQty, out.typedUnit, p.unit) : out.typedQty;
+    if (q !== undefined) out.qty = round(q);
+  }
+  return out;
+}
+const firstIssue = (fc: FlowCtx) => pending(fc).findIndex((x) => !x.productId || x.qty === undefined);
+const tankItems = (fc: FlowCtx, tank: Tank): Item[] =>
+  pending(fc)
+    .filter((x) => x.tank === tank && x.productId && x.qty !== undefined)
+    .map((x) => ({ productId: x.productId!, quantity: x.qty!, unit: productById(fc, x.productId)!.unit }));
 
 const stockAb: Flow = {
   id: "stock_ab",
@@ -275,92 +395,136 @@ const stockAb: Flow = {
       },
     },
     {
-      key: "aKg",
-      ask: (fc) => {
-        const last = lastStock(fc);
-        return {
-          text: "🅰️ Baja A berapa kg? (kg of A)",
-          options: last?.type === "stock_ab" ? [{ label: `Macam dulu: ${formatQty(last.stockAb.aKg, "kg")}`, value: String(last.stockAb.aKg) }] : [],
-        };
+      key: "form",
+      // A typed sentence the AI already read skips the form.
+      skip: (fc) => fc.draft.aKg !== undefined && fc.draft.bKg !== undefined,
+      ask: (fc) => ({
+        text: lines(
+          "📝 Tekan borang di bawah untuk salin, tukar nombor yang lain, kemudian hantar.",
+          "(Tap the form to copy it, change what's different, send it back.)",
+          "",
+          "Baja Tambahan: tulis nama + berapa, contoh: Calcium 2 kg. Tiada = tiada.",
+        ),
+        form: formTemplate(fc),
+      }),
+      parse: (t) => {
+        const form = parseStockForm(t);
+        return form ? { value: form } : { error: "Salin borang di atas, isi dan hantar. (Copy the form above, fill it in, send it.)" };
       },
-      parse: number(1000, "5"),
+      apply: (fc, value) => {
+        const f = value as StockForm;
+        const set = (key: string, v: unknown) => v !== undefined && (fc.draft[key] = v);
+        set("aKg", f.aKg);
+        set("waterL", f.aWaterL);
+        set("bKg", f.bKg);
+        set("bWaterL", f.bWaterL);
+        fc.draft.daysAgo = f.daysAgo ?? 0;
+        fc.draft.pending = f.extras.map((x) => resolve(fc, x));
+        fc.draft.form = true;
+      },
+    },
+    // Only asked when the form left something out.
+    { key: "aKg", ask: () => ({ text: "🅰️ Baja A berapa kg? (kg of A)" }), parse: number(1000, "14") },
+    {
+      key: "waterL",
+      ask: () => ({ text: "💧 Air tangki A berapa liter? (Water in tank A)", options: [{ label: `${STOCK_TANK_L} L`, value: String(STOCK_TANK_L) }] }),
+      parse: number(100_000, "140"),
     },
     {
       key: "bKg",
       ask: (fc) => ({ text: "🅱️ Baja B berapa kg? (kg of B)", options: [{ label: `Sama dengan A (${formatQty(fc.draft.aKg as number, "kg")})`, value: String(fc.draft.aKg) }] }),
-      parse: number(1000, "5"),
+      parse: number(1000, "14"),
     },
     {
-      key: "waterL",
-      ask: (fc) => {
-        const last = lastStock(fc);
-        const sizes = unique([STOCK_TANK_L, ...(last?.type === "stock_ab" ? [last.stockAb.waterL] : [])]);
-        return { text: "💧 Air setiap tangki berapa liter? (Water in each tank)", options: sizes.map((s) => ({ label: `${s} L`, value: String(s) })) };
-      },
+      key: "bWaterL",
+      ask: (fc) => ({
+        text: "💧 Air tangki B berapa liter? (Water in tank B)",
+        options: [{ label: `Sama dengan A (${formatQty(fc.draft.waterL as number, "L")})`, value: String(fc.draft.waterL) }],
+      }),
       parse: number(100_000, "140"),
     },
     {
-      key: "extra",
-      auto: (fc) => (tambahan(fc).length === 0 ? { value: DONE } : undefined),
+      // One question per Baja Tambahan that isn't in Main Supplies yet or has no amount.
+      key: "fix",
+      skip: (fc) => firstIssue(fc) < 0,
       ask: (fc) => {
-        const added = extras(fc).map((x) => x.productId);
+        const x = pending(fc)[firstIssue(fc)];
+        if (x.productId) {
+          const p = productById(fc, x.productId)!;
+          return { text: `📏 ${p.name} (tangki ${x.tank}) berapa? Contoh: 2 ${p.unit || "kg"} (Amount)` };
+        }
+        const hits = tambahan(fc).filter((p) => p.name.toLowerCase().includes(x.name.toLowerCase()) || x.name.toLowerCase().includes(p.name.toLowerCase()));
         return {
-          text: extras(fc).length
-            ? `Dah masuk dalam A: ${extras(fc).map((x) => itemText(x, fc.catalog.products)).join(", ")}\nAda lagi Baja Tambahan? (Any more?)`
-            : "➕ Ada campur Baja Tambahan dalam A? (Extra fertilizer in A?)",
+          text: hits.length
+            ? `➕ "${x.name}" (tangki ${x.tank}) — yang mana satu? (Which one?)`
+            : `🆕 "${x.name}" (tangki ${x.tank}) belum ada dalam Main Supplies. Tambah sebagai Baja Tambahan?\n(Not in Main Supplies yet. Add it?)`,
           options: [
-            ...tambahan(fc).filter((p) => !added.includes(p.id)).slice(0, 8).map((p) => ({ label: p.name, value: p.id })),
-            { label: extras(fc).length ? "✅ Cukup (done)" : "❌ Tiada (none)", value: DONE },
+            ...hits.slice(0, 6).map((p) => ({ label: p.name, value: p.id })),
+            { label: `🆕 Tambah "${x.name}"`, value: ADD },
+            { label: "❌ Buang (remove)", value: DROP },
           ],
         };
       },
       parse: (t, fc) => {
-        if (t === DONE) return { value: DONE };
+        const x = pending(fc)[firstIssue(fc)];
+        if (x.productId) return amountFor(productById(fc, x.productId), t);
+        if (t === ADD || t === DROP) return { value: t };
         const found = matchProduct(t, tambahan(fc));
         if (found) return "product" in found ? { value: found.product.id } : found;
-        return { error: "Tak jumpa. Pilih butang, atau tambah dulu di 📦 Main Supplies. (Not found.)" };
+        return { error: "Pilih butang. (Pick a button.)" };
       },
-    },
-    {
-      key: "extraQty",
-      skip: (fc) => fc.draft.extra === DONE,
-      ask: (fc) => {
-        const p = productById(fc, fc.draft.extra)!;
-        return { text: `📏 Berapa ${p.unit} ${p.name}? (Amount)` };
-      },
-      parse: (t, fc) => amountFor(productById(fc, fc.draft.extra), t),
       apply: (fc, value) => {
-        const p = productById(fc, fc.draft.extra)!;
-        fc.draft.extras = [...extras(fc), { productId: p.id, quantity: value as number, unit: p.unit }];
-        fc.draft.extraQty = value;
+        const list = [...pending(fc)];
+        const i = firstIssue(fc);
+        const x = list[i];
+        if (x.productId) list[i] = { ...x, qty: value as number };
+        else if (value === DROP) list.splice(i, 1);
+        else {
+          let id = value as string;
+          if (value === ADD) {
+            const unit = x.typedUnit === "kg" || x.typedUnit === "g" || x.typedUnit === "L" || x.typedUnit === "ml" ? x.typedUnit : "kg";
+            const product: Product = { id: randomUUID(), name: x.name, category: "baja_tambahan", unit };
+            fc.draft.newProducts = [...newProducts(fc.draft), product];
+            id = product.id;
+          }
+          list[i] = { ...x, productId: id };
+        }
+        fc.draft.pending = list;
+        // New products are only in the catalog once the draft has them, so resolve amounts afterwards.
+        const now = makeCtx(fc.draft, fc.catalog);
+        fc.draft.pending = list.map((y) => resolve(now, y));
       },
-      after: () => ({ goto: "extra", clear: ["extra", "extraQty"] }),
+      after: (fc) => (firstIssue(makeCtx(fc.draft, fc.catalog)) >= 0 ? { goto: "fix", clear: [] } : undefined),
     },
     whenStep,
   ],
   summary: (fc) => {
-    const d = fc.draft as { aKg: number; bKg: number; waterL: number };
+    const d = fc.draft as { aKg: number; bKg: number; waterL: number; bWaterL: number };
     const ab = productById(fc, fc.draft.ab);
+    const added = newProducts(fc.draft).map((p) => p.id);
+    const extra = (tank: Tank) => tankItems(fc, tank).map((x) => `     + ${itemText(x, fc.catalog.products)}${added.includes(x.productId) ? " 🆕" : ""}`);
     return lines(
       "🪣 STOCK AB — semak dulu: (check first)",
       `📅 ${whenLabel(fc)}`,
-      `🅰️ A ${formatQty(d.aKg, "kg")} dalam ${formatQty(d.waterL, "L")} air`,
-      ...extras(fc).map((x) => `     + ${itemText(x, fc.catalog.products)}`),
-      `🅱️ B ${formatQty(d.bKg, "kg")} dalam ${formatQty(d.waterL, "L")} air`,
+      `🅰️ A ${formatQty(d.aKg, "kg")} + ${formatQty(d.waterL, "L")} air`,
+      ...extra("A"),
+      `🅱️ B ${formatQty(d.bKg, "kg")} + ${formatQty(d.bWaterL, "L")} air`,
+      ...extra("B"),
       ab && `📦 Dari stok: ${ab.name}`,
     );
   },
   build: (fc) => {
-    const d = fc.draft as { aKg: number; bKg: number; waterL: number; ab?: string };
+    const d = fc.draft as { aKg: number; bKg: number; waterL: number; bWaterL: number; ab?: string };
+    const used = pending(fc).map((x) => x.productId);
     return {
       kind: "activity",
-      products: newProducts(fc.draft),
+      products: newProducts(fc.draft).filter((p) => used.includes(p.id)),
       activity: {
         id: randomUUID(),
         type: "stock_ab",
         occurredAt: occurredAt(fc),
         photos: [],
-        stockAb: { productId: d.ab, aKg: d.aKg, bKg: d.bKg, waterL: d.waterL, extras: extras(fc) },
+        stockAb: { productId: d.ab, aKg: d.aKg, bKg: d.bKg, waterL: d.waterL, bWaterL: d.bWaterL, extras: tankItems(fc, "A"), extrasB: tankItems(fc, "B") },
       },
     };
   },
@@ -636,7 +800,7 @@ function store(step: Step, fc: FlowCtx, value: unknown) {
 
 // Moves past steps that are already answered, not needed, or answer themselves.
 // Returns the next question, or undefined once everything is filled in.
-export function nextQuestion(s: FlowState, catalog: Catalog): { text: string; options: Option[] } | undefined {
+export function nextQuestion(s: FlowState, catalog: Catalog): { text: string; options: Option[]; form?: string } | undefined {
   const flow = FLOWS[s.flow];
   const fc = makeCtx(s.draft, catalog);
   while (s.step < flow.steps.length) {
@@ -652,7 +816,7 @@ export function nextQuestion(s: FlowState, catalog: Catalog): { text: string; op
       continue;
     }
     const q = step.ask(fc);
-    return { text: q.text, options: q.options ?? [] };
+    return { text: q.text, options: q.options ?? [], form: q.form };
   }
   return undefined;
 }
