@@ -37,8 +37,9 @@ const confirmKeyboard = new InlineKeyboard()
   .text("✅ Betul, simpan", "c:ok").row()
   .text("🔁 Ulang", "c:redo").text("❌ Batal", "c:no");
 
-function keyboardFor(options: Option[] = []) {
-  const kb = new InlineKeyboard();
+const COPY_MAX = 256;
+
+function keyboardFor(options: Option[] = [], kb = new InlineKeyboard()) {
   rows(options).forEach((row) => {
     row.forEach((o) => kb.text(o.label, `w:${options.indexOf(o)}`));
     kb.row();
@@ -67,10 +68,15 @@ async function ask(ctx: BotContext) {
   const q = nextQuestion(s as FlowState, catalog);
   if (q) {
     s.values = q.options.map((o) => o.value);
-    const reply_markup = q.options.length ? keyboardFor(q.options) : undefined;
-    // A form goes in a code block: one tap copies it.
-    if (q.form) await ctx.reply(`${escapeHtml(q.text)}\n\n<pre>${escapeHtml(q.form)}</pre>`, { parse_mode: "HTML", reply_markup });
-    else await ctx.reply(q.text, { reply_markup });
+    // A form goes in a code block with a "copy" button under it (Telegram allows up to 256 characters).
+    if (q.form) {
+      const kb = q.form.length <= COPY_MAX ? new InlineKeyboard().copyText("📋 Salin borang (copy form)", q.form).row() : new InlineKeyboard();
+      keyboardFor(q.options, kb);
+      await ctx.reply(`${escapeHtml(q.text)}\n\n<pre><code class="language-borang">${escapeHtml(q.form)}</code></pre>`, {
+        parse_mode: "HTML",
+        reply_markup: kb.inline_keyboard.some((row) => row.length) ? kb : undefined,
+      });
+    } else await ctx.reply(q.text, { reply_markup: q.options.length ? keyboardFor(q.options) : undefined });
     return;
   }
   s.values = [];
